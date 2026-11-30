@@ -459,13 +459,14 @@ export type ExtensionTokenScope = (typeof EXTENSION_TOKEN_SCOPES)[number]
 /**
  * 新配对默认授予的 scope：最小可用集。
  *
- * 不含 tasks:control（暂停/继续）与 tasks:delete（删除）：默认凭据只能建任务、看列表、
- * 交给流媒体，任何"改状态/丢进度"的操作都要用户在设置页显式勾选。
+ * 默认允许建任务、看列表、暂停/继续（tasks:control）与流媒体；不含 tasks:delete（删除）。
+ * 删除会丢弃用户进度，必须由用户在设置页显式授权。
  * 这与最小权限原则一致——配对弹窗里用户点的是"允许扩展添加下载"，不是"允许它删任务"。
  */
 export const DEFAULT_EXTENSION_TOKEN_SCOPES: readonly ExtensionTokenScope[] = [
   'download:add',
   'tasks:read',
+  'tasks:control',
   'stream:control'
 ]
 

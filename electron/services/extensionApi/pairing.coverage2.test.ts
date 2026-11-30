@@ -196,7 +196,7 @@ describe('handlePairingRequest 成功与确认链', () => {
     expect(add).toHaveBeenCalledTimes(1)
     const record = add.mock.calls[0][0]
     expect(record).toEqual(expect.objectContaining({
-      scopes: ['download:add', 'tasks:read', 'stream:control'],
+      scopes: ['download:add', 'tasks:read', 'tasks:control', 'stream:control'],
       extensionId: CHROME_ID,
       extensionName: '浏览器扩展',
       origin: ORIGIN
@@ -205,7 +205,7 @@ describe('handlePairingRequest 成功与确认链', () => {
     expect(host.logger.info).toHaveBeenCalledWith('已允许浏览器扩展配对（浏览器扩展 / ' + CHROME_ID + '）')
     expect(host.apply).toHaveBeenCalledTimes(1)
     expect(host.send).toHaveBeenCalledWith(res, 200, {
-      ok: true, token: record.token, scopes: ['download:add', 'tasks:read', 'stream:control'], port: 6800, extensionId: CHROME_ID
+      ok: true, token: record.token, scopes: ['download:add', 'tasks:read', 'tasks:control', 'stream:control'], port: 6800, extensionId: CHROME_ID
     })
   })
 
@@ -323,6 +323,6 @@ describe('showPairingDialog', () => {
     const detail = String(h.state.dialogArgs!.detail)
     expect(detail).toContain('扩展 ID：abc')
     expect(detail).not.toContain('版本：')
-    expect(detail).toContain('允许后该扩展可以：添加下载任务、查看任务列表、发起流媒体下载。')
+    expect(detail).toContain('允许后该扩展可以：添加下载任务、查看任务列表、暂停 / 恢复任务、发起流媒体下载。')
   })
 })

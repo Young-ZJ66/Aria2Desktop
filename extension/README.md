@@ -13,9 +13,9 @@ Chrome/Edge 扩展：把浏览器里的下载交给 Aria2 Desktop 处理。
 > （仅限本机扩展来源）。确认框会显示扩展名称、扩展 ID、来源与本次**实际授予的权限范围**，
 > 请核对后再允许。如果应用弹出了你没有预期的配对请求，请点「拒绝」。
 
-配对签发的 token 默认只含**最小权限**：`download:add`（添加下载）、`tasks:read`（查看任务）、
-`stream:control`（流媒体下载）。它**不能**删除任务（`tasks:delete` 需显式授权），
-也不等于 RPC 密钥——拿不到引擎的完整控制权。
+配对签发的 token 默认只含**最小可用权限**：`download:add`（添加下载）、`tasks:read`（查看任务）、
+`tasks:control`（暂停/继续任务）、`stream:control`（流媒体下载）。它**不能**删除任务
+（`tasks:delete` 需显式授权），也不等于 RPC 密钥——拿不到引擎的完整控制权。
 
 > 可选加固：启动 App 前设置环境变量 `ARIA2_EXTENSION_ALLOWED_IDS=<扩展ID>[,<扩展ID>...]`，
 > 可把允许配对的扩展 ID 限制在已知名单内（不设置则不限制，保持开发者加载解压版可用）。

@@ -121,7 +121,7 @@ export async function handlePairingRequest(
     return
   }
 
-  // 默认令牌只授予最小 scope（中1）：download:add / tasks:read / stream:control。
+  // 默认令牌只授予最小可用 scope（中1）：download:add / tasks:read / tasks:control / stream:control。
   // 队列移除（remove）需要 tasks:delete，默认不签发；弹窗按这份实际列表展示能力，不做过度承诺。
   const scopes = [...DEFAULT_EXTENSION_TOKEN_SCOPES]
 
@@ -153,7 +153,7 @@ export async function handlePairingRequest(
   }
 
   // 签发受限 token：**不再把 RPC 密钥交给扩展**（D-06）。
-  // 密钥能删任意文件、改任意配置；token 只能做 scope 里列出的事（默认三项），
+  // 密钥能删任意文件、改任意配置；token 只能做 scope 里列出的事（默认四项），
   // 且可在设置页按扩展单独撤销，泄露面小得多。
   const token = createExtensionToken()
   host.store().add({

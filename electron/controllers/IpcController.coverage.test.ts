@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import * as path from 'node:path'
 
 const h = vi.hoisted(() => {
   const state = {
@@ -331,7 +332,8 @@ vi.mock('../../src/shared/fileCategories', () => ({
 }))
 
 function fsKey(p: string): string {
-  return p.replace(/\\/g, '/')
+  // 与 fileHandlers 的 path.resolve(path.normalize(...)) 保持同一口径：Linux 上 'E:/...' 也会被解析成 cwd 下的绝对路径
+  return path.resolve(p).replace(/\\/g, '/')
 }
 
 vi.mock('fs', () => ({
@@ -635,9 +637,9 @@ describe('文件通道的兜底', () => {
     const handlers = await registered()
     expect(await handlers.get('open-file')!({}, 'E:/downloads/missing.zip')).toEqual({ success: false, error: 'Path not found' })
     state.files.add('E:/downloads/a.zip')
-    expect(await handlers.get('open-path')!({}, 'E:/downloads/a.zip')).toEqual({ success: false, error: 'Only directories can be opened' })
+    expect(await handlers.get('open-path')!({}, path.resolve('E:/downloads/a.zip'))).toEqual({ success: false, error: 'Only directories can be opened' })
     state.dirs.add('E:/downloads/sub')
-    expect(await handlers.get('open-path')!({}, 'E:/downloads/sub')).toEqual({ success: true })
+    expect(await handlers.get('open-path')!({}, path.resolve('E:/downloads/sub'))).toEqual({ success: true })
   })
 
   it('路径策略判定抛错时文件通道不崩', async () => {
@@ -686,7 +688,7 @@ describe('文件通道的兜底', () => {
     const handlers = await registered()
     state.dirs.add('E:/downloads/sub')
     state.openPathThrows = true
-    expect(await handlers.get('open-path')!({}, 'E:/downloads/sub')).toEqual({ success: false, error: 'Error: openPath boom' })
+    expect(await handlers.get('open-path')!({}, path.resolve('E:/downloads/sub'))).toEqual({ success: false, error: 'Error: openPath boom' })
   })
 
   it('压缩包在下载根内时交给解压服务', async () => {

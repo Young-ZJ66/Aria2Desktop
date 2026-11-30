@@ -16,7 +16,9 @@ import {
 describe('normalizeFileUrl 边界', () => {
   it('file:// 后直接跟盘符时把 host 段并回路径', () => {
     const normalized = normalizeFileUrl('file://C:/App/dist/vue/index.html')
-    expect(normalized).toContain('c:/app/dist/vue/index.html')
+    // 只有 Windows 分支会小写归一；类 Unix 保留原盘符大小写
+    const expectedPath = process.platform === 'win32' ? 'c:/app/dist/vue/index.html' : 'C:/App/dist/vue/index.html'
+    expect(normalized).toContain(expectedPath)
     expect(normalized).toBe(normalizeFileUrl('file:///C:/App/dist/vue/index.html'))
   })
 

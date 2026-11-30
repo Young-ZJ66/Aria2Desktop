@@ -51,7 +51,7 @@ export interface ExtensionPairingCopy {
   labelOrigin: string
   labelVersion: string
   unknown: string
-  /** 与默认签发 scope（download:add / tasks:read / stream:control）一致的兜底文案：
+  /** 与默认签发 scope（download:add / tasks:read / tasks:control / stream:control）一致的兜底文案：
    *  配对确认框正常路径用 describeGrantedScopes() 按本次实际 scope 生成 detail，不读这里 */
   canDo: string
   cannotDo: string
@@ -68,7 +68,7 @@ const EXTENSION_PAIRING: Record<MainLocale, ExtensionPairingCopy> = {
     labelOrigin: '来源',
     labelVersion: '版本',
     unknown: '未知',
-    canDo: '允许后该扩展可以：添加下载任务、查看任务列表、发起流媒体下载。',
+    canDo: '允许后该扩展可以：添加下载任务、查看任务列表、暂停 / 恢复任务、发起流媒体下载。',
     cannotDo: '它**不会**拿到你的 RPC 密钥，你可以随时在扩展设置页撤销授权。'
   },
   en: {
@@ -81,7 +81,7 @@ const EXTENSION_PAIRING: Record<MainLocale, ExtensionPairingCopy> = {
     labelOrigin: 'Origin',
     labelVersion: 'Version',
     unknown: 'unknown',
-    canDo: 'If allowed, the extension can add downloads, list tasks, and start media downloads.',
+    canDo: 'If allowed, the extension can add downloads, list and pause/resume tasks, and start media downloads.',
     cannotDo: 'It does **not** get your RPC secret, and you can revoke access on the extension settings page at any time.'
   }
 }

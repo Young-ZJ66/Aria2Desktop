@@ -532,7 +532,7 @@ describe('单实例与启动', () => {
     expect(h.state.userData).toBe('E:/user-data')
   })
 
-  it('开发态用 execPath 作为 AppUserModelID，打包态用固定的应用 ID', async () => {
+  it.skipIf(process.platform !== 'win32')('开发态用 execPath 作为 AppUserModelID，打包态用固定的应用 ID', async () => {
     await loadMain()
     expect(h.state.aumids).toEqual([process.execPath])
     h.state.aumids = []

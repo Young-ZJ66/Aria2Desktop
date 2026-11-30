@@ -513,9 +513,9 @@ describe('normalizeTokenScopes / hasExtensionScope', () => {
     expect(normalizeTokenScopes(['tasks:delete', 'tasks:control'])).toEqual(['tasks:control', 'tasks:delete'])
   })
 
-  it('配对默认 scope 最小化：不含 tasks:control / tasks:delete', () => {
-    expect([...DEFAULT_EXTENSION_TOKEN_SCOPES].sort()).toEqual(['download:add', 'stream:control', 'tasks:read'])
-    expect(DEFAULT_EXTENSION_TOKEN_SCOPES).not.toContain('tasks:control')
+  it('配对默认 scope：可看可暂停，仍不含 tasks:delete', () => {
+    expect([...DEFAULT_EXTENSION_TOKEN_SCOPES].sort()).toEqual(['download:add', 'stream:control', 'tasks:control', 'tasks:read'])
+    expect(DEFAULT_EXTENSION_TOKEN_SCOPES).toContain('tasks:control')
     expect(DEFAULT_EXTENSION_TOKEN_SCOPES).not.toContain('tasks:delete')
   })
 

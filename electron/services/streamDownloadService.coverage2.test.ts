@@ -838,11 +838,16 @@ describe('流媒体服务的兜底与边界', () => {
 
   it('取消时按平台结束整棵进程树（Windows 走 taskkill，类 Unix 走进程组）', async () => {
     const { onEvent } = makeEvents()
-    const started = await startStreamDownload(makeRequest(), onEvent)
-    expect(cancelStreamDownload(started.id!)).toBe(true)
-    expect(state.spawnSyncCalls[0]).toMatchObject({ file: 'taskkill' })
-
     const original = Object.getOwnPropertyDescriptor(process, 'platform')
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
+    try {
+      const started = await startStreamDownload(makeRequest(), onEvent)
+      expect(cancelStreamDownload(started.id!)).toBe(true)
+      expect(state.spawnSyncCalls[0]).toMatchObject({ file: 'taskkill' })
+    } finally {
+      if (original) Object.defineProperty(process, 'platform', original)
+    }
+
     Object.defineProperty(process, 'platform', { value: 'linux', configurable: true })
     const killSpy = vi.spyOn(process, 'kill').mockImplementation((() => { throw new Error('ESRCH') }) as unknown as typeof process.kill)
     try {

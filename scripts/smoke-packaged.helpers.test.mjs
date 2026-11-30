@@ -281,6 +281,11 @@ const READY_LOG = [
 function runMainWith(argv) {
   const originalArgv = process.argv
   process.argv = ['node', 'smoke-packaged.mjs', ...argv]
+  // 构建产物在类 Unix 上带可执行位；测试 fixture 默认 0644，这里补上以免 readOptions 拒绝
+  const exeIndex = argv.indexOf('--exe')
+  if (exeIndex >= 0 && argv[exeIndex + 1]) {
+    try { fs.chmodSync(path.resolve(argv[exeIndex + 1]), 0o755) } catch { /* 文件不存在时交由 main 报错 */ }
+  }
   const log = vi.spyOn(console, 'log').mockImplementation(() => {})
   const error = vi.spyOn(console, 'error').mockImplementation(() => {})
   return {

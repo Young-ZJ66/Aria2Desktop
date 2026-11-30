@@ -995,8 +995,8 @@ describe('/api/pair 配对', () => {
     const body = json(res) as Record<string, unknown>
     expect(String(body.token)).toMatch(/^ext_[A-Za-z0-9_-]{43}$/)
     expect(body.secret).toBeUndefined()
-    // 中1/低6：默认令牌只给最小 scope，tasks:control / tasks:delete 都不在默认集合里
-    expect(body.scopes).toEqual(['download:add', 'tasks:read', 'stream:control'])
+    // 中1/低6：默认令牌不含 tasks:delete；暂停/继续（tasks:control）仍属默认可用能力
+    expect(body.scopes).toEqual(['download:add', 'tasks:read', 'tasks:control', 'stream:control'])
     expect(body.port).toBe(6800)
     expect(body.extensionId).toBe(EXTENSION_ID)
     expect(h.state.added[0]).toMatchObject({ extensionId: EXTENSION_ID, extensionName: '测试扩展' })
@@ -1018,7 +1018,7 @@ describe('/api/pair 配对', () => {
     await makeServer()
     await call({ method: 'POST', url: '/api/pair', headers: { origin: EXTENSION_ORIGIN } }, { name: '测试扩展' })
     const options = h.state.dialogCalls[0] as { detail: string }
-    expect(options.detail).toContain('允许后该扩展可以：添加下载任务、查看任务列表、发起流媒体下载。')
+    expect(options.detail).toContain('允许后该扩展可以：添加下载任务、查看任务列表、暂停 / 恢复任务、发起流媒体下载。')
     // 默认 token 不含 tasks:delete；旧文案"可以新建下载"既不完整也不对应实际 scope
     expect(options.detail).not.toContain('可以：新建下载')
   })

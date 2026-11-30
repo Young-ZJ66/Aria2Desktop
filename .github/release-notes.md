@@ -5,7 +5,7 @@
 - **Web 控制台会话隔离**：每次登录创建独立服务端会话（最多 100 个、8 小时过期），退出只吊销当前会话，不再互相顶掉；SSE 连接在会话或令牌被吊销时立即断开。
 - **Web 控制台访问控制**：登录与任务接口增加速率限制；非 GET 请求校验 Origin / Referer / Host；Cookie 增加反向代理下的 Secure 判定；畸形 Cookie / Host 返回 400 而不是 500。
 - **Web 控制台稳定性**：修复 allowedIps 空 CIDR 位被当成 /0 匹配全部 IPv4、localhost / ::1 规则失效的问题；SSE 增加背压和 1 MiB 慢客户端断连保护；审计日志对 URL 凭据脱敏并限制长度。
-- **扩展配对收紧**：支持扩展 ID 白名单（ARIA2_EXTENSION_ALLOWED_IDS，未配置时保持兼容）；配对确认框展示扩展名称、ID、来源与实际授权范围；默认权限收窄为添加下载、读取任务、流媒体控制，删除任务需单独的 tasks:delete 权限。
+- **扩展配对收紧**：支持扩展 ID 白名单（ARIA2_EXTENSION_ALLOWED_IDS，未配置时保持兼容）；配对确认框展示扩展名称、ID、来源与实际授权范围；默认权限收窄为添加下载、读取任务、暂停/恢复任务与流媒体控制，删除任务需单独的 tasks:delete 权限。
 - **扩展消息与配置校验**：消息处理校验发送方；保存配置时校验主机名、端口、路径与令牌格式。
 - **Webhook SSRF 防护**：投递前解析 A/AAAA 并逐个校验私网、回环、链路本地与 CGNAT 地址，3xx 不再跟随；密钥反查失败时直接失败，不再降级为无签名投递。
 - **插件隔离**：插件 worker 只继承白名单环境变量；插件 vm 禁用 eval / new Function；本地插件加载时复验 SHA-256 与 Ed25519 签名，升级新增权限时强制停用并提示。
@@ -36,7 +36,7 @@
 - **Isolated Web Console sessions**: each login now gets its own server-side session (up to 100, 8-hour expiry); signing out revokes only the current session instead of logging everyone out. SSE connections close as soon as their session or token is revoked.
 - **Web Console access controls**: rate limits for login and task endpoints; Origin / Referer / Host validation on non-GET requests; proxy-aware Secure cookie handling; malformed Cookie / Host values return 400 instead of 500.
 - **Web Console hardening**: fixed allowedIps rules where an empty CIDR prefix matched all IPv4 addresses and localhost / ::1 rules were rejected; added SSE backpressure with a 1 MiB slow-client cutoff; audit logs redact URL credentials and cap entry size.
-- **Stricter extension pairing**: optional extension-ID allowlist (ARIA2_EXTENSION_ALLOWED_IDS, backward compatible when unset); the confirmation dialog shows the extension name, ID, origin and granted scopes; default scopes are limited to adding downloads, reading tasks and stream control, while deleting tasks requires the separate tasks:delete scope.
+- **Stricter extension pairing**: optional extension-ID allowlist (ARIA2_EXTENSION_ALLOWED_IDS, backward compatible when unset); the confirmation dialog shows the extension name, ID, origin and granted scopes; default scopes are limited to adding downloads, reading tasks, pause/resume and stream control, while deleting tasks requires the separate tasks:delete scope.
 - **Extension message and settings validation**: messages must come from the extension itself; saved settings validate host, port, path and token format.
 - **Webhook SSRF protection**: before delivery, all resolved A/AAAA addresses are checked against private, loopback, link-local and CGNAT ranges; redirects are no longer followed; failed signing-key lookup now fails instead of falling back to unsigned delivery.
 - **Plugin isolation**: plugin workers inherit only an allowlisted environment; the plugin VM disables eval / new Function; local plugins are re-verified against their SHA-256 and Ed25519 signature on load, and upgrades that add permissions force the plugin to stay disabled with a warning.

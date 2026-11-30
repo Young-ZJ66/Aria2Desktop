@@ -4,7 +4,7 @@ import * as path from 'node:path'
 // logger 是 electron-log 的薄封装，价值全在「前缀怎么拼」「重复初始化会不会重复配置」这两点，
 // 所以这里把 electron-log 换成一个记录调用的假对象来断言。
 const log = vi.hoisted(() => {
-  const file = { path: 'E:\\data\\logs\\main.log' }
+  const file = { path: 'E:/data/logs/main.log' }
   return {
     info: vi.fn(),
     warn: vi.fn(),
@@ -102,7 +102,7 @@ describe('setupLogging', () => {
 describe('getLogFilePaths', () => {
   it('返回文件绝对路径与所在目录（设置页「打开日志目录」直接用它，不自己拼）', () => {
     const result = getLogFilePaths()
-    expect(result.file).toBe('E:\\data\\logs\\main.log')
-    expect(result.dir).toBe('E:\\data\\logs')
+    expect(result.file).toBe('E:/data/logs/main.log')
+    expect(result.dir).toBe('E:/data/logs')
   })
 })
