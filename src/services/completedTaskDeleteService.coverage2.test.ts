@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Aria2Task } from '@/types/aria2'
+import i18n from '@/i18n'
 
 const removePersistedTask = vi.fn()
 const removeTaskTime = vi.fn()
@@ -52,14 +53,14 @@ describe('completedTaskDeleteService coverage2：路径与删除边界', () => {
     deleteFiles.mockResolvedValueOnce({ success: true, results: [{ success: false, path: 'D:/a' }] })
     const result = await completedTaskDeleteService.deleteCompletedTask(task({ files: [{ path: 'D:/a' }] as never }), true)
     expect(result.success).toBe(false)
-    expect(result.errors[0]).toContain('未知')
+    expect(result.errors[0]).toContain(i18n.global.t('common.unknown'))
   })
 
   it('整体删除失败且无 error 时使用 common.unknown 文案', async () => {
     deleteFiles.mockResolvedValueOnce({ success: false })
     const result = await completedTaskDeleteService.deleteCompletedTask(task({ files: [{ path: 'D:/a' }] as never }), true)
     expect(result.success).toBe(false)
-    expect(result.errors[0]).toContain('未知')
+    expect(result.errors[0]).toContain(i18n.global.t('common.unknown'))
   })
 
   it('删除文件抛非 Error 时字符串化', async () => {
