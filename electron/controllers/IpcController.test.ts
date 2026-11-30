@@ -649,7 +649,7 @@ describe('外链与文件操作边界', () => {
     state.files.add(file)
     expect(await handlers.get('open-file')!({}, file)).toEqual({ success: true })
     expect(state.shellCalls[0].kind).toBe('open')
-    expect(state.shellCalls[0].arg.replace(/\\/g, '/')).toBe(file)
+    expect(fsKey(state.shellCalls[0].arg)).toBe(file)
   })
 
   it('open-path 只接受绝对目录并拒绝 UNC', async () => {
