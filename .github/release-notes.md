@@ -12,7 +12,6 @@
 - **MCP 权限**：resources/read、prompts/get 补 tasks:read 校验；tools/call 未登记作用域直接拒绝；破坏性工具继续要求 confirm。
 - **IPC 与外部链接**：IPC 入口改为默认拒绝（fail-closed），处理器异常统一转成通道 failureValue 并记录日志；外部链接仅放行白名单站点；更新说明改用纯文本渲染；CSP 在 index.html 与响应头使用同一策略。
 - **更新安装安全**：安装包路径必须位于临时目录；不再信任 update-state.json 中的 downloadedPath；下载冲突目标限制在下载根目录内。
-- **二进制校验**：补齐 Windows x64 / ia32 两枚 aria2c.exe 的 SHA-256 审计值。
 
 ## 🛠 修复
 
@@ -23,15 +22,6 @@
 - 修复自动重试不区分错误码、按任务名共享重试计数的问题，只对可恢复错误重试并按 gid 独立计数。
 - 修复插件市场与插件下载跟随重定向扩大 SSRF 面、插件升级保留旧启用状态导致权限静默扩张的问题。
 - 修复 Web 控制台退出登录静默失败、内部异常信息直接回显、SSE 慢客户端缓冲无上限的问题。
-- 修复任务列表六个行内操作约 110 行重复样板与任务 Store 五类职责耦合（拆分为组合式函数与纯解析器，行为不变）。
-- 修复 lint 配置：`--ignore-pattern .gitignore` 实际不读取 .gitignore，生成物目录被全量扫描（曾报 320,514 problems）；scripts 目录恢复 lint 覆盖，`lint` 不再默认 `--fix`，另设 `lint:fix`。
-- 修复版本号脚本对 v1.5.10 等版本的前缀误判、扩展 CRX 候选路径只支持 Windows、dist 脚本缺少 `--publish never` 与引擎校验的问题。
-
-## ⚙️ 变更
-
-- 主进程 IpcController、extensionApiServer、webConsoleServer 按职责拆分，对外通道、签名与状态码保持不变。
-- 单元测试覆盖率提升至语句 99.88% / 分支 98.29% / 函数 100% / 行 99.96%；CI 阈值提高为语句 99.5 / 分支 97 / 函数 99.5 / 行 99.5，并新增 Linux 校验作业。
-- README 补充 ffmpeg 按需下载的 GPL / LGPL 说明；插件开发、Webhook 自动化、headless 与扩展文档同步实际权限模型和 CLI `--yes` 用法。
 
 ---
 
@@ -53,7 +43,6 @@
 - **MCP permissions**: resources/read and prompts/get now require tasks:read; tools/call rejects tools without a registered scope; destructive tools still require confirm.
 - **IPC and external links**: IPC entry points are now fail-closed, handler exceptions are converted to the channel failureValue and logged; external links are limited to allowlisted sites; update notes are rendered as plain text; index.html and response headers share one CSP policy.
 - **Update installer safety**: installer paths must stay inside the temp directory; downloadedPath from update-state.json is no longer trusted; download-conflict targets are constrained to the download root.
-- **Binary verification**: added SHA-256 values for the Windows x64 and ia32 aria2c.exe binaries.
 
 ## 🛠 Fixes
 
@@ -64,15 +53,6 @@
 - Fixed auto-retry retrying non-recoverable errors and sharing counters by task name; retries now use an error-code allowlist and count per gid.
 - Fixed plugin market/plugin downloads following redirects and expanding the SSRF surface, and plugin upgrades silently expanding permissions.
 - Fixed Web Console sign-out failing silently, internal error messages leaking to clients, and unbounded SSE buffering for slow clients.
-- Removed roughly 110 lines of duplicated task-row operations and split the task store's five responsibilities into composables and a pure parser, with unchanged behaviour.
-- Fixed the lint configuration: `--ignore-pattern .gitignore` does not read .gitignore, so generated output directories were scanned (previously 320,514 problems); scripts are linted again, `lint` no longer runs `--fix` by default and `lint:fix` was added.
-- Fixed version-script prefix collisions for versions such as v1.5.10, Windows-only extension CRX browser candidates, and missing `--publish never` / engine checks in dist scripts.
-
-## ⚙️ Changes
-
-- Split IpcController, extensionApiServer and webConsoleServer by responsibility without changing external channels, signatures or status codes.
-- Raised unit-test coverage to 99.88% statements / 98.29% branches / 100% functions / 99.96% lines; CI thresholds are now 99.5 / 97 / 99.5 / 99.5, and a Linux verification job was added.
-- Expanded README with the ffmpeg on-demand download and GPL / LGPL notes; synchronised plugin-development, webhook automation, headless and extension documentation with the actual permission model and CLI `--yes` usage.
 
 ---
 
