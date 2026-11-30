@@ -282,9 +282,58 @@ async function resolveCategoryDir(url, config, fileNameHint = '') {
 }
 
 // Load config from storage
-/** 配置的同步缓存：onDeterminingFilename 这类必须同步决策的监听器使用。
-  SW 冷启动时先以默认值占位，storage 读取/变更到达后即刷新 */
+/** getConfig 最近一次读到的配置（storage 变更时同步）。只作缓存与排障用：
+  onDeterminingFilename 不再同步依赖它——冷启动（高1）会在异步链路里自己 await getConfig() */
 let cachedConfig = { ...DEFAULT_CONFIG }
+
+/** 配对令牌形态：App 只发 ext_ + 43 位 base64url，格式不对一律不写入配置 */
+const EXTENSION_TOKEN_PATTERN = /^ext_[A-Za-z0-9_-]{43}$/
+const HOST_PATTERN = /^[a-z0-9._:[\]-]{1,255}$/
+
+function isExtensionTokenFormat(value) {
+  return typeof value === 'string' && EXTENSION_TOKEN_PATTERN.test(value)
+}
+
+/**
+ * 归一化弹窗保存的配置（中2）：storage 里的值是所有 fetch/RPC 的输入，
+ * 类型不对或明显越界就拒绝，避免把任意值写进去再拼进 URL。
+ * 返回 { ok:true, config } 或 { ok:false, error }，错误文案直接展示给用户。
+ */
+function normalizeIncomingConfig(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: i18n('invalidConfig') }
+  }
+  const host = typeof raw.host === 'string' ? raw.host.trim().toLowerCase() : ''
+  if (!HOST_PATTERN.test(host) || !/[a-z0-9]/.test(host)) {
+    return { ok: false, error: i18n('invalidHost') }
+  }
+  if (!Number.isInteger(raw.port) || raw.port < 1 || raw.port > 65535) {
+    return { ok: false, error: i18n('invalidPort') }
+  }
+  const path = typeof raw.path === 'string' && raw.path.startsWith('/') && raw.path.length <= 256
+    ? raw.path
+    : DEFAULT_CONFIG.path
+  const secret = typeof raw.secret === 'string' ? raw.secret.trim().slice(0, 512) : ''
+  let token = typeof raw.token === 'string' ? raw.token.trim() : ''
+  if (token && !isExtensionTokenFormat(token)) {
+    // 形如 ext_xxx 但长度/字符不对：丢弃而不是原样保存，避免每次请求都 401
+    console.warn('丢弃格式不合法的配对令牌')
+    token = ''
+  }
+  return {
+    ok: true,
+    config: {
+      host,
+      port: raw.port,
+      path,
+      secret,
+      token,
+      enabled: typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_CONFIG.enabled,
+      interceptAll: typeof raw.interceptAll === 'boolean' ? raw.interceptAll : DEFAULT_CONFIG.interceptAll,
+      allowCookies: typeof raw.allowCookies === 'boolean' ? raw.allowCookies : DEFAULT_CONFIG.allowCookies
+    }
+  }
+}
 
 async function getConfig() {
   const result = await chrome.storage.local.get('config')
@@ -292,9 +341,6 @@ async function getConfig() {
   return cachedConfig
 }
 
-function getCachedConfig() {
-  return cachedConfig
-}
 
 // Save config to storage
 async function saveConfig(config) {
@@ -341,13 +387,18 @@ async function startPairing() {
         ...config,
         // D-06：App 现在只发受限 token，不再把 RPC 密钥交给扩展。
         // 兼容旧版 App（只会回 secret）：哪种存在就存哪种，凭据选择见 getAppCredential。
-        token: typeof data.token === 'string' ? data.token : '',
-        secret: typeof data.secret === 'string' ? data.secret : '',
+        // 低2：只接受形态正确的 token；格式不对就当没给，保留原有凭据。
+        // 配对成功也不能清空手填的 secret：用户可能正用 RPC 密钥直连。
+        token: isExtensionTokenFormat(data.token) ? data.token : config.token,
+        secret: typeof data.secret === 'string' && data.secret.trim() ? data.secret : config.secret,
         host: 'localhost',
         port: Number.isInteger(data.port) && data.port > 0 ? data.port : config.port
       })
       result = { ok: true }
       showNotification('pairingDoneTitle', i18n('pairingDoneDesc'))
+    } else if (data?.code === 'extension_not_allowed') {
+      // 中1：App 侧配置了扩展 ID 白名单且本扩展不在其中
+      result = { ok: false, error: i18n('pairingNotAllowed') }
     } else if (data?.code === 'pairing_denied') {
       result = { ok: false, error: i18n('pairingDenied') }
     } else if (data?.code === 'pairing_forbidden') {
@@ -364,6 +415,9 @@ async function startPairing() {
   }
   try {
     await chrome.storage.local.set({ lastPairing: { ...result, at: Date.now() } })
+  } catch (error) {
+    // 写不进 storage 只影响弹窗展示最近一次结果，配对本身已完成
+    console.warn('写入配对结果失败:', error)
   } finally {
     clearInterval(keepAlive)
   }
@@ -722,21 +776,30 @@ function classifySniffedResource(details) {
   return 'other'
 }
 
-function persistSnifferTab(tabId) {
+let snifferPersistWarned = false
+
+/** 嗅探结果写入 storage.session（中5：await 并捕获，不再让 promise 悬空） */
+async function persistSnifferTab(tabId) {
   if (!chrome.storage?.session) return
   const key = SNIFFER_STORAGE_PREFIX + tabId
   const map = snifferByTab.get(tabId)
   try {
-    if (map) chrome.storage.session.set({ [key]: [...map.values()] })
-    else chrome.storage.session.remove(key)
-  } catch { /* 存储不可用时仅保留内存数据 */ }
+    if (map) await chrome.storage.session.set({ [key]: [...map.values()] })
+    else await chrome.storage.session.remove(key)
+  } catch (error) {
+    // 存储不可用时仅保留内存数据；只提示一次，避免每条请求都刷日志
+    if (!snifferPersistWarned) {
+      snifferPersistWarned = true
+      console.warn('写入嗅探缓存失败，仅保留内存数据:', error)
+    }
+  }
 }
 
 function scheduleSnifferPersist(tabId) {
   if (!chrome.storage?.session || snifferPersistTimers.has(tabId)) return
   const timer = setTimeout(() => {
     snifferPersistTimers.delete(tabId)
-    persistSnifferTab(tabId)
+    void persistSnifferTab(tabId)
   }, 250)
   snifferPersistTimers.set(tabId, timer)
 }
@@ -754,7 +817,10 @@ async function hydrateSnifferTab(tabId) {
       for (const row of rows) if (row?.id && row?.url) map.set(row.id, row)
       if (map.size) snifferByTab.set(tabId, map)
     }
-  } catch { /* 读取失败时从空列表开始 */ }
+  } catch (error) {
+    // 读取失败时从空列表开始，但要留痕：storage 异常会表现成"嗅探永远为空"
+    console.warn('读取嗅探缓存失败，从空列表开始:', error)
+  }
 }
 
 function rememberSniffedRequest(details) {
@@ -781,29 +847,56 @@ function rememberSniffedRequest(details) {
   scheduleSnifferPersist(details.tabId)
 }
 
-if (chrome.webRequest?.onBeforeRequest) {
-  chrome.webRequest.onBeforeRequest.addListener((details) => {
-    if (details.tabId >= 0) {
-      snifferByTab.delete(details.tabId)
-      persistSnifferTab(details.tabId)
+/**
+ * 注册网络嗅探监听（中4）：MV3 下缺少 webRequest 权限/宿主权限时 addListener 可能直接抛异常，
+ * 而这里是模块顶层——一抛就整个 SW 启动失败，连右键菜单和拦截下载都一起没了。
+ * 因此逐个 try/catch：失败的监听跳过（嗅探降级为空列表），其余功能照常，并提示一次原因。
+ */
+let snifferListenersWarned = false
+
+function warnSnifferDegraded(error) {
+  if (snifferListenersWarned) return
+  snifferListenersWarned = true
+  console.warn('网络嗅探监听注册失败，嗅探功能已降级:', error)
+  showNotification('snifferDegradedTitle', i18n('snifferDegraded'))
+}
+
+function registerSnifferListeners() {
+  if (!chrome.webRequest) warnSnifferDegraded(new Error('webRequest API unavailable'))
+  const register = (label, addListener) => {
+    try {
+      addListener()
+    } catch (error) {
+      console.warn('注册嗅探监听失败(' + label + '):', error)
+      warnSnifferDegraded(error)
     }
-  }, { urls: ['http://*/*', 'https://*/*'], types: ['main_frame'] })
-}
-if (chrome.webRequest?.onCompleted) {
-  chrome.webRequest.onCompleted.addListener(rememberSniffedRequest, { urls: ['http://*/*', 'https://*/*'], types: SNIFFER_TYPES })
-}
-if (chrome.tabs?.onRemoved) {
-  chrome.tabs.onRemoved.addListener((tabId) => {
-    snifferByTab.delete(tabId)
-    snifferHydratedTabs.delete(tabId)
-    const timer = snifferPersistTimers.get(tabId)
-    if (timer) { clearTimeout(timer); snifferPersistTimers.delete(tabId) }
-    persistSnifferTab(tabId)
+  }
+  register('onBeforeRequest', () => {
+    chrome.webRequest?.onBeforeRequest?.addListener((details) => {
+      if (details.tabId >= 0) {
+        snifferByTab.delete(details.tabId)
+        void persistSnifferTab(details.tabId)
+      }
+    }, { urls: ['http://*/*', 'https://*/*'], types: ['main_frame'] })
+  })
+  register('onCompleted', () => {
+    chrome.webRequest?.onCompleted?.addListener(rememberSniffedRequest, { urls: ['http://*/*', 'https://*/*'], types: SNIFFER_TYPES })
+  })
+  register('tabs.onRemoved', () => {
+    chrome.tabs?.onRemoved?.addListener((tabId) => {
+      snifferByTab.delete(tabId)
+      snifferHydratedTabs.delete(tabId)
+      const timer = snifferPersistTimers.get(tabId)
+      if (timer) { clearTimeout(timer); snifferPersistTimers.delete(tabId) }
+      void persistSnifferTab(tabId)
+    })
+  })
+  register('onErrorOccurred', () => {
+    chrome.webRequest?.onErrorOccurred?.addListener(rememberSniffedRequest, { urls: ['http://*/*', 'https://*/*'], types: SNIFFER_TYPES })
   })
 }
-if (chrome.webRequest?.onErrorOccurred) {
-  chrome.webRequest.onErrorOccurred.addListener(rememberSniffedRequest, { urls: ['http://*/*', 'https://*/*'], types: SNIFFER_TYPES })
-}
+
+registerSnifferListeners()
 
 async function getSnifferData() {
   try {
@@ -1076,117 +1169,6 @@ function showNotification(titleKey, message, isError = false) {
   } catch { /* 忽略 */ }
 }
 
-/**
- * 在页面里跑的媒体探测函数（注入到目标标签页执行，不能引用本文件任何变量）。
- *
- * 只收集**可直接下载**的地址：`<video src>` / `<source src>` / `poster` 不取。
- * `blob:` 与 `m3u8/mpd` 另行标记原因——它们要么是 MSE 拼出来的流、要么是分片清单，
- * 直接交给 aria2 只会得到一个几 KB 的清单文件，需要 App 的流媒体模式处理。
- */
-function detectPageMedia() {
-  const items = []
-  const seen = new Set()
-  const push = (url, kind, label) => {
-    if (!url || seen.has(url)) return
-    seen.add(url)
-    items.push({ url, kind, label: (label || '').slice(0, 80) })
-  }
-  // blob: 说明视频是 MSE 拼出来的，真实分片在网络层，扩展看不到
-  for (const video of document.querySelectorAll('video')) {
-    const src = video.currentSrc || video.src || ''
-    if (!src) continue
-    const label = video.getAttribute('title') || video.getAttribute('aria-label') || ''
-    if (src.startsWith('blob:')) push(src, 'blob', label)
-    else if (/\.(m3u8|mpd)(?:[?#]|$)/i.test(src)) push(src, 'stream', label)
-    else push(src, 'file', label)
-    for (const source of video.querySelectorAll('source')) {
-      const s = source.src
-      if (s) push(s, /\.(m3u8|mpd)(?:[?#]|$)/i.test(s) ? 'stream' : 'file', '')
-    }
-  }
-  // <audio> 同样支持（播客、音频页），语义与 video 一致
-  for (const audio of document.querySelectorAll('audio')) {
-    const src = audio.currentSrc || audio.src || ''
-    if (src) push(src, src.startsWith('blob:') ? 'blob' : 'file', '')
-  }
-  return items.slice(0, 20)
-}
-
-/** 探测当前标签页的媒体地址（需要 scripting + 该标签页的临时宿主权限，即用户点击扩展图标时授予） */
-async function detectActiveTabMedia() {
-  try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
-    if (!tab?.id || !/^https?:/i.test(tab.url || '')) {
-      return { success: false, error: i18n('mediaUnsupportedPage') }
-    }
-    const results = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      func: detectPageMedia
-    })
-    const items = Array.isArray(results) && results[0] ? results[0].result || [] : []
-    return { success: true, items, pageUrl: tab.url || '' }
-  } catch (error) {
-    // 未授予该站点权限 / 页面是受限页（chrome://、商店页）时都会走到这里
-    return { success: false, error: i18n('mediaPermissionDenied'), detail: String(error instanceof Error ? error.message : error) }
-  }
-}
-
-/**
- * 抓取当前标签页的全部可下载链接（批量发送功能的数据源）。
- * 收集范围：页面内所有 http(s) 锚点（按 URL 去重）+ video/audio/source 的 src。
- * 执行在目标页面上下文里（chrome.scripting），本函数必须自包含——
- * 不能引用 background.js 的任何闭包变量。
- */
-/**
- * 注入目标页面执行的链接采集器（必须自包含：不能引用 background.js 的闭包）。
- * 收集所有 http(s) 锚点（按 URL 去重）+ video/audio/source 的 src。
- */
-function collectPageLinks() {
-  const seen = new Set()
-  const out = []
-  for (const anchor of document.querySelectorAll('a[href]')) {
-    let url
-    try {
-      url = new URL(anchor.getAttribute('href'), location.href).href
-    } catch {
-      continue
-    }
-    if (!/^https?:/i.test(url) || seen.has(url)) continue
-    seen.add(url)
-    const text = (anchor.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 80)
-    out.push({ url, text })
-  }
-  for (const el of document.querySelectorAll('video[src], audio[src], source[src]')) {
-    let url
-    try {
-      url = new URL(el.getAttribute('src'), location.href).href
-    } catch {
-      continue
-    }
-    if (!/^https?:/i.test(url) || seen.has(url)) continue
-    seen.add(url)
-    out.push({ url, text: el.tagName.toLowerCase() + ' media' })
-  }
-  return out.slice(0, 200)
-}
-
-async function grabActiveTabLinks() {
-  try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
-    if (!tab?.id || !/^https?:/i.test(tab.url || '')) {
-      return { success: false, error: i18n('mediaUnsupportedPage') }
-    }
-    const results = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      func: collectPageLinks
-    })
-    const links = Array.isArray(results) && results[0] ? results[0].result || [] : []
-    return { success: true, links, pageUrl: tab.url || '' }
-  } catch (error) {
-    return { success: false, error: i18n('mediaPermissionDenied'), detail: String(error instanceof Error ? error.message : error) }
-  }
-}
-
 // ── 批量发送（D-08）─────────────────────────────────────
 // 旧实现是串行 for 循环：200 条链接每条都要等一次 App 建任务（含文件名探测），
 // 实测最坏情况下要几分钟，期间弹窗只能显示"发送中"，用户既看不到进度也关不掉。
@@ -1213,12 +1195,20 @@ function withTimeout(promise, ms) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
 }
 
+let batchPersistWarned = false
+
 /** 队列快照写入 storage.session（SW 重启后仍可续传；浏览器重启即清空，符合"临时队列"语义） */
-function persistBatchState(state) {
+async function persistBatchState(state) {
   if (!chrome.storage?.session) return
   try {
-    chrome.storage.session.set({ [BATCH_QUEUE_KEY]: state })
-  } catch { /* 存储不可用时仅保留内存状态 */ }
+    await chrome.storage.session.set({ [BATCH_QUEUE_KEY]: state })
+  } catch (error) {
+    // 存储不可用时仅保留内存状态；进度条仍能通过广播更新，只留痕一次
+    if (!batchPersistWarned) {
+      batchPersistWarned = true
+      console.warn('写入批量队列快照失败，仅保留内存状态:', error)
+    }
+  }
 }
 
 /** 把进度广播给弹窗；弹窗没开时 sendMessage 会 reject，静默忽略 */
@@ -1360,12 +1350,15 @@ async function resumePendingBatch() {
     }
     if (pending === 0) return
     await runBatch(state)
-  } catch { /* 续传失败不影响其它功能 */ }
+  } catch (error) {
+    // 续传失败不影响其它功能，但必须留痕：否则表现为"批次永远停在一半"
+    console.warn('续传批量发送失败:', error)
+  }
 }
 
 // Context menu: Download link with Aria2
-// SW 冷启动即预热配置缓存：onDeterminingFilename 可能早于任何 getConfig 调用触发，
-// 没有缓存时拦截决策会跳过（漏拦）。storage 变更监听保持缓存实时。
+// SW 冷启动预热配置缓存：纯优化（少一次 storage 读取），正确性不依赖它——
+// onDeterminingFilename 现在自己 await getConfig() 再决策。storage 变更监听保持缓存实时。
 void getConfig()
 // SW 冷启动续传未完成的批量发送（D-08）：只在本文件被重新求值时执行一次
 void resumePendingBatch()
@@ -1468,7 +1461,10 @@ async function retryViaBrowser(downloadItem, suggested, config) {
       if (cookies && cookies.length > 0) {
         headers.push({ name: 'Cookie', value: cookies.map(c => `${c.name}=${c.value}`).join('; ') })
       }
-    } catch { /* 未授予该站点权限时静默跳过 */ }
+    } catch (error) {
+      // 未授予该站点权限时会走到这里：兜底重下只是不带 Cookie，但要留痕便于排查
+      console.warn('读取站点 Cookie 失败，兜底重下不带 Cookie:', error)
+    }
   }
   if (headers.length > 0) options.headers = headers
 
@@ -1486,27 +1482,42 @@ async function retryViaBrowser(downloadItem, suggested, config) {
 }
 
 /** 下载拦截监听体（注册处的 Firefox 兼容说明见上方） */
-function onDeterminingFilename(downloadItem) {
+function onDeterminingFilename(downloadItem, suggest) {
   // 竞态防御（A2）：本监听器必须**同步**返回 true（表示"异步给决策"），
   // Chrome 才会等我们；此前是 async 函数——第一个 await 期间 Chrome 已按默认
   // 文件名继续下载，小文件在 cancel 落地前就完成了，cancel 对已完成的下载
   // 会失败且不在任何 try/catch 内，炸掉整个处理器（sendToAria2 与兜底全部
   // 走不到，且留下 unhandled rejection）。
   //
-  // 拦截决策基于模块级配置缓存（同步可读，见 getCachedConfig）；
-  // 实际的 cancel/sendToAria2 异步进行，返回 true 后 Chrome 会等待。
-  const config = getCachedConfig()
-  if (!config || !config.enabled || !config.interceptAll) return
-  if (SKIPPED_SCHEMES.some(scheme => downloadItem.url.startsWith(scheme))) return
-  // A3 护栏：刚由本兜底重下的下载不再拦截，否则"取消→重下→再拦截"死循环
-  if (isRecentRedownload(downloadItem.url)) return
+  // 冷启动（高1）：SW 刚被唤醒时 cachedConfig 还是默认值，若同步读缓存就会漏拦。
+  // 因此返回 true 之后在异步链路里 await getConfig() 拿真实配置再决策；
+  // 不拦截时必须调用 suggest() 释放事件，否则 Chrome 会一直等这个下载挂住。
+  let released = false
+  const release = (filename) => {
+    if (released) return
+    released = true
+    if (typeof suggest !== 'function') return
+    try {
+      suggest(filename ? { filename } : undefined)
+    } catch (error) {
+      console.warn('释放下载决策失败:', error)
+    }
+  }
 
   const processing = (async () => {
+    const config = await getConfig()
+    if (!config || !config.enabled || !config.interceptAll) { release(); return }
+    if (SKIPPED_SCHEMES.some(scheme => downloadItem.url.startsWith(scheme))) { release(); return }
+    // A3 护栏：刚由本兜底重下的下载不再拦截，否则"取消→重下→再拦截"死循环
+    if (isRecentRedownload(downloadItem.url)) { release(); return }
+
     // 先取消浏览器下载（快文件可能已完成——cancel 对已完成的下载会失败，
     // 此时保留浏览器下载结果，仅提示拦截失败的原因）
     try {
       await chrome.downloads.cancel(downloadItem.id)
     } catch {
+      // 取消失败说明下载仍在浏览器手里：必须把决策权交还，否则下载会卡住
+      release()
       showNotification('interceptFailed', i18n('errCannotConnect', [downloadItem.url]), true)
       return
     }
@@ -1541,8 +1552,12 @@ function onDeterminingFilename(downloadItem) {
     }
   })()
 
-  // 吞掉异步链路的意外错误（已各自处理），避免 unhandled rejection
-  processing.catch(() => { /* 保留浏览器下载，静默 */ })
+  // 吞掉异步链路的意外错误（已各自处理），避免 unhandled rejection；
+  // 兜底也要释放决策，避免下载一直挂着。
+  processing.catch((error) => {
+    console.warn('拦截下载失败，保留浏览器下载:', error)
+    release()
+  })
 
   // 告知 Chrome：决策异步给出（取消成功后本次下载即终止，无需 suggest）
   return true
@@ -1550,13 +1565,33 @@ function onDeterminingFilename(downloadItem) {
 
 // Handle messages from popup
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  // 中2：只接受本扩展自己的页面（popup）发来的消息。其它扩展/网页即使能发消息，
+  // 也不能借这里改配置或驱动下载。
+  if (sender?.id !== chrome.runtime.id) {
+    console.warn('忽略来源不是本扩展的消息:', sender?.id)
+    return false
+  }
+  if (!message || typeof message !== 'object') return false
+
   if (message.action === 'getConfig') {
     getConfig().then(sendResponse)
     return true
   }
 
   if (message.action === 'saveConfig') {
-    saveConfig(message.config).then(() => sendResponse({ success: true }))
+    // 中2：先归一化/校验再落盘，并如实回报成功或失败（storage 异常不能假成功）
+    const normalized = normalizeIncomingConfig(message.config)
+    if (!normalized.ok) {
+      sendResponse({ success: false, error: normalized.error })
+      return false
+    }
+    saveConfig(normalized.config)
+      .then(() => sendResponse({ success: true, config: normalized.config }))
+      .catch((error) => {
+        // 写失败必须如实回报，否则弹窗显示"已保存"但重启后配置丢失
+        console.warn('保存扩展配置失败:', error)
+        sendResponse({ success: false, error: i18n('saveConfigFailed') })
+      })
     return true
   }
 
@@ -1595,16 +1630,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       message.pageUrl || '',
       message.headers || []
     ).then(sendResponse)
-    return true
-  }
-
-  if (message.action === 'detectPageMedia') {
-    detectActiveTabMedia().then(sendResponse)
-    return true
-  }
-
-  if (message.action === 'grabPageLinks') {
-    grabActiveTabLinks().then(sendResponse)
     return true
   }
 

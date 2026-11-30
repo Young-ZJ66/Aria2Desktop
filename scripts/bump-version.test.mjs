@@ -104,6 +104,25 @@ describe('单文件改写', () => {
     expect(next).not.toContain('beta.3')
   })
 
+  it('更新日志里的历史 tag 不被前缀误改（v1.5.10）', () => {
+    const text = '# v1.5.1 更新日志\n\nhttps://github.com/o/r/compare/v1.5.0...v1.5.1\n' +
+      '更早：https://github.com/o/r/compare/v1.4.0...v1.5.10\n'
+    const next = rewriteFile('.github/release-notes.md', text, '1.6.0')
+    expect(next.split('\n')[0]).toBe('# v1.6.0 更新日志')
+    expect(next).toContain('...v1.6.0')
+    // 子串替换会把这行改成 v1.6.00，等于篡改了历史版本链接
+    expect(next).toContain('v1.5.10')
+    expect(next).not.toContain('v1.6.00')
+  })
+
+  it('稳定版 bump 不误伤预发布 tag（v1.5.0-beta.1 保持原样）', () => {
+    const text = '# v1.5.0 更新日志\n\nhttps://github.com/o/r/compare/v1.4.9...v1.5.0\n' +
+      '预发布：https://github.com/o/r/compare/v1.4.9...v1.5.0-beta.1\n'
+    const next = rewriteFile('.github/release-notes.md', text, '1.6.0')
+    expect(next).toContain('...v1.6.0')
+    expect(next).toContain('v1.5.0-beta.1')
+  })
+
   it('内容已是最新时返回 null（不写盘）', () => {
     expect(rewriteFile('package.json', JSON.stringify({ version: '1.5.0' }, null, 2) + '\n', '1.5.0')).toBeNull()
     expect(rewriteFile('.github/release-notes.md', '# v1.5.0 更新日志\n', '1.5.0')).toBeNull()

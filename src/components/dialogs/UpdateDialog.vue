@@ -11,8 +11,8 @@
       <!-- 更新日志始终保留展示（下载过程中也不隐藏） -->
       <div v-if="uiStore.updateNotes" class="update-notes">
         <div class="update-notes-title">{{ t('generalSettings.updateNotesTitle') }}</div>
-        <!-- 内容来自本项目 GitHub Releases 的 atom 订阅源（已净化），v-html 渲染富文本 -->
-        <div class="update-notes-body" v-html="sanitizedNotes"/>
+        <!-- 内容来自本项目 GitHub Releases 的 atom 订阅源，按纯文本渲染（见 notesText 的说明） -->
+        <div class="update-notes-body">{{ notesText }}</div>
       </div>
 
       <template v-if="uiStore.updateDialogState === 'prompt'">
@@ -98,35 +98,37 @@ const checksumUnavailable = ref(false)
 const closable = computed(() => uiStore.updateDialogState !== 'downloading')
 
 /**
- * 净化 GitHub Releases 的更新日志 HTML（白名单式移除危险结构）：
- * - 移除脚本/样式/内嵌对象类标签（含 SVG/MathML 等可携带事件、表单类标签）
- * - 移除 on* 内联事件属性（含反引号等变体）
- * - 移除 javascript:/vbscript:/data: 危险协议
- * - 移除 style 属性（防 CSS 注入/内容遮挡）
- * - 链接统一新窗口打开并隔离源
- * 注意：内容来自本项目 GitHub Releases（低信任面），仍不放开任意标签，仅保留排版类元素。
+ * 更新日志按**纯文本**渲染。
+ *
+ * 内容来自本项目 GitHub Releases 的 atom 订阅源，原本用正则做白名单净化后 v-html
+ * 渲染。正则净化 HTML 天然不可靠（HTML 解析是上下文相关的：属性值里的 '>'、被截断
+ * 的标签、注释里的闭合标签都能骗过逐条 replace），而这段文案只需要"能读"。
+ * 因此改成纯文本：标签全部剥掉，只保留换行、列表符号与基本实体解码——
+ * 无论远端内容被改成什么，文本节点都不可能执行脚本。
  */
-const sanitizedNotes = computed(() => sanitizeHtml(uiStore.updateNotes))
+const notesText = computed(() => toPlainText(uiStore.updateNotes))
 
-/** 整段移除的危险标签（含其内容） */
-const DANGEROUS_TAGS = 'script|style|iframe|object|embed|link|meta|svg|math|form|input|button|textarea|select|base'
-
-function sanitizeHtml(html: string): string {
+/** 把 Releases 说明的 HTML 压成可读纯文本（保留段落/列表换行） */
+function toPlainText(html: string): string {
   if (!html) return ''
-  let result = html
-  // 移除成对出现的危险标签及其内容
-  result = result.replace(new RegExp(`<(?:${DANGEROUS_TAGS})\\b[\\s\\S]*?<\\/\\1\\s*>`, 'gi'), '')
-  // 移除未闭合的危险标签（如 <script ...> 后被截断）
-  result = result.replace(new RegExp(`<(?:${DANGEROUS_TAGS})\\b[^>]*>`, 'gi'), '')
-  // 移除内联事件属性（on*="..." / on*'...' / on*`...`）
-  result = result.replace(/\son[a-z]+\s*=\s*(`[^`]*`|"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-  // 移除 javascript:/vbscript:/data: 协议的 href/src/xlink:href
-  result = result.replace(/(?:href|src|xlink:href|action|formaction)\s*=\s*(["'])\s*(?:javascript|vbscript|data):[^"']*\1/gi, '$1="#"')
-  // 移除 style 属性
-  result = result.replace(/\sstyle\s*=\s*("[^"]*"|'[^']*')/gi, '')
-  // 链接新窗口打开并隔离源
-  result = result.replace(/<a\b/gi, '<a target="_blank" rel="noopener noreferrer"')
-  return result
+  return html
+    // 换行类标签先转成换行，避免整段文字挤成一行
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|h[1-6]|tr|blockquote)>/gi, '\n')
+    // 列表项加符号，剥掉标签后仍能看出层级
+    .replace(/<li\b[^>]*>/gi, '• ')
+    // 其余标签（含属性里的内容）整段丢弃
+    .replace(/<[^>]*>/g, '')
+    // 基本实体解码：顺序上 &amp; 必须最后，否则 &amp;lt; 会被解成 <
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&amp;/gi, '&')
+    // 压缩空行，避免列表项之间出现大片留白
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
 }
 
 let unsubscribeUpdateStatus: (() => void) | null = null
@@ -271,50 +273,12 @@ function restartToUpdate() {
   font-size: var(--ds-text-small-size);
   line-height: 1.7;
   word-break: break-word;
+  /* 纯文本渲染：换行与缩进由 toPlainText 生成的 \n 决定，不能靠 HTML 结构 */
+  white-space: pre-wrap;
   color: var(--ds-text-muted);
   background: var(--ds-bg-sunken);
   border: 1px solid var(--ds-border-subtle);
   border-radius: var(--ds-radius-md);
-}
-
-/* 渲染 GitHub Releases 富文本的基础排版 */
-.update-notes-body :deep(h1),
-.update-notes-body :deep(h2),
-.update-notes-body :deep(h3) {
-  margin: var(--ds-space-8) 0 var(--ds-space-6);
-  font-size: var(--ds-text-body-size);
-  font-weight: 600;
-  color: var(--ds-text-strong);
-}
-
-.update-notes-body :deep(ul),
-.update-notes-body :deep(ol) {
-  margin: var(--ds-space-4) 0;
-  padding-left: var(--ds-space-20);
-}
-
-.update-notes-body :deep(li) {
-  margin: var(--ds-space-2) 0;
-}
-
-.update-notes-body :deep(p) {
-  margin: var(--ds-space-6) 0;
-}
-
-.update-notes-body :deep(a) {
-  color: var(--ds-accent-text);
-}
-
-.update-notes-body :deep(code) {
-  padding: 1px var(--ds-space-4);
-  font-family: var(--ds-font-mono);
-  font-size: var(--ds-text-micro-size);
-  border-radius: var(--ds-radius-xs);
-  background: var(--ds-bg-sunken);
-}
-
-.update-notes-body :deep(img) {
-  max-width: 100%;
 }
 
 .update-downloading-text,

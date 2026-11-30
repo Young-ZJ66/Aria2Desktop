@@ -39,8 +39,7 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const packageVersion = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8')).version
 
 const crypto = await import('node:crypto')
-const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519')
-const PUBLIC_PEM = publicKey.export({ type: 'spki', format: 'pem' }).toString()
+const { privateKey } = crypto.generateKeyPairSync('ed25519')
 const PRIVATE_PEM = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
 
 function entry(overrides = {}) {

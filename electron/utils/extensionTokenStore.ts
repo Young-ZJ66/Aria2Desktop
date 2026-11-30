@@ -1,15 +1,38 @@
 import * as fs from 'fs'
-import type { ExtensionTokenRecord } from './extensionApiCore'
+import {
+  EXTENSION_TOKEN_SCOPES,
+  isExtensionTokenFormat,
+  isExtensionTokenScope,
+  type ExtensionTokenRecord
+} from './extensionApiCore'
 
 /** 配对签发的 token 落盘文件名（放在 userData 下，与 settings.json 分开：它是凭据不是配置） */
 export const TOKEN_FILE_NAME = 'extension-tokens.json'
 /** 最多保留的 token 条数：防止反复配对把文件撑大（超出时淘汰最久未使用的） */
 export const MAX_TOKEN_RECORDS = 20
 
-/** 只保留形态合法的记录：token 是字符串且 scopes 是数组，其余一律丢弃 */
+/**
+ * 只保留形态完全合法的记录（低8）：字段类型/长度/scope 枚举逐项校验，其余一律丢弃。
+ *
+ * 为什么必须从严：这个文件是**凭据**来源，且可能被设置导入、端到端脚本或用户手动编辑。
+ * 形态错误的记录若被当成有效记录，会以不可预期的方式进入鉴权（例如 scopes 里混入未知值、
+ * token 长度任意、extensionId 非字符串导致按扩展撤销失效）。丢弃的代价只是让用户重新配对一次，
+ * 比"带着脏数据放行"安全得多。
+ */
 function isValidRecord(row: unknown): row is ExtensionTokenRecord {
-  const record = row as ExtensionTokenRecord
-  return typeof record?.token === 'string' && Array.isArray(record?.scopes)
+  if (typeof row !== 'object' || row === null || Array.isArray(row)) return false
+  const record = row as Record<string, unknown>
+  if (typeof record.token !== 'string' || !isExtensionTokenFormat(record.token)) return false
+  if (!Array.isArray(record.scopes)) return false
+  if (record.scopes.length === 0 || record.scopes.length > EXTENSION_TOKEN_SCOPES.length) return false
+  // 任一未知 scope 都整条丢弃：不能"过滤未知项后继续用"，否则脏记录会以缩小后的权限静默生效
+  if (!record.scopes.every((scope) => isExtensionTokenScope(scope))) return false
+  if (typeof record.extensionId !== 'string' || record.extensionId.length === 0 || record.extensionId.length > 128) return false
+  if (typeof record.extensionName !== 'string' || record.extensionName.length > 128) return false
+  if (typeof record.origin !== 'string' || record.origin.length === 0 || record.origin.length > 256) return false
+  if (typeof record.createdAt !== 'number' || !Number.isFinite(record.createdAt) || record.createdAt <= 0) return false
+  if (record.lastSeenAt !== undefined && (typeof record.lastSeenAt !== 'number' || !Number.isFinite(record.lastSeenAt))) return false
+  return true
 }
 
 /**

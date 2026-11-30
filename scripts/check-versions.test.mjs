@@ -6,7 +6,7 @@
  * 这里把每条规则单独钉死，避免以后放宽成"看起来差不多就行"。
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { checkVersions, collectVersions, expectedPinnedTag, extensionVersionFor, main } from './check-versions.mjs'
+import { checkVersions, collectVersions, expectedPinnedTag, extensionVersionFor, main, releaseNotesHasVersion } from './check-versions.mjs'
 
 /**
  * main() 的失败分支只能在"仓库自身不自洽"时触发，而那种状态不该被提交。
@@ -98,6 +98,40 @@ describe('版本一致性校验', () => {
     const failures = checkVersions(healthy({ releaseNotesFirstLine: '# v1.5.0-beta.2 更新日志' }))
     expect(failures).toHaveLength(1)
     expect(failures[0]).toContain('release-notes.md')
+  })
+
+  it('更新日志里的更长版本号不算命中（1.5.1 不匹配 1.5.10）', () => {
+    // 子串匹配会让 v1.5.10 通过 1.5.1 的校验，tag 与日志其实不是同一版
+    const failures = checkVersions(healthy({
+      pkgVersion: '1.5.1',
+      lockRootVersion: '1.5.1',
+      lockPackageVersion: '1.5.1',
+      pinnedTag: 'v1.5.1',
+      extensionVersion: '1.5.1',
+      releaseNotesFirstLine: '# v1.5.10 更新日志'
+    }))
+    expect(failures).toHaveLength(1)
+    expect(failures[0]).toContain('首行没有本次版本号 1.5.1')
+  })
+
+  it('更新日志里的预发布号不算稳定版的命中（1.5.0 不匹配 1.5.0-beta.1）', () => {
+    const failures = checkVersions(healthy({
+      pkgVersion: '1.5.0',
+      lockRootVersion: '1.5.0',
+      lockPackageVersion: '1.5.0',
+      pinnedTag: 'v1.5.0',
+      extensionVersion: '1.5.0',
+      releaseNotesFirstLine: '# v1.5.0-beta.1 更新日志'
+    }))
+    expect(failures).toHaveLength(1)
+    expect(failures[0]).toContain('首行没有本次版本号 1.5.0')
+  })
+
+  it('releaseNotesHasVersion 只认 # v<version> 的完整 tag 边界', () => {
+    expect(releaseNotesHasVersion('# v1.5.1 更新日志', '1.5.1')).toBe(true)
+    expect(releaseNotesHasVersion('# v1.5.10 更新日志', '1.5.1')).toBe(false)
+    expect(releaseNotesHasVersion('# v1.5.1-beta.1 更新日志', '1.5.1')).toBe(false)
+    expect(releaseNotesHasVersion('', '1.5.1')).toBe(false)
   })
 
   it('多处不一致时全部列出，不只报第一条', () => {

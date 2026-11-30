@@ -32,21 +32,57 @@ const keyPath = path.resolve(process.env.CRX_KEY_PATH || path.join(root, '.crx',
 /** 打进 crx 的文件（与商店打包保持一致，README 之类不进去） */
 const PACK_ENTRIES = ['manifest.json', 'background.js', 'popup.html', 'popup.js', 'icons', '_locales']
 
-const BROWSER_CANDIDATES = [
-  'C:/Program Files/Google/Chrome/Application/chrome.exe',
-  'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
-  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-  'C:/Program Files/Microsoft/Edge/Application/msedge.exe'
-]
+/**
+ * 各平台可能装着 Chrome / Edge / Chromium 的位置。
+ *
+ * 为什么按平台分开：原实现只列了 Windows 路径，在 macOS / Linux 上必然抛「未找到打包器」，
+ * 只能靠 CRX_BROWSER 手工指定，而本地发版与 CI 常常不是 Windows。Windows 的候选与顺序
+ * 保持原样（先 Chrome 后 Edge），避免改变既有机器上挑中的打包器。
+ */
+export function browserCandidatesFor(platform = process.platform) {
+  if (platform === 'win32') {
+    return [
+      'C:/Program Files/Google/Chrome/Application/chrome.exe',
+      'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+      'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+      'C:/Program Files/Microsoft/Edge/Application/msedge.exe'
+    ]
+  }
+  if (platform === 'darwin') {
+    // .app 包里可执行文件不一定与产品同名（Chromium 恰好同名），故显式配对
+    const apps = [
+      ['Google Chrome', 'Google Chrome'],
+      ['Microsoft Edge', 'Microsoft Edge'],
+      ['Chromium', 'Chromium']
+    ]
+    const dirs = ['/Applications', path.join(os.homedir(), 'Applications')]
+    return dirs.flatMap((dir) => apps.map(([bundle, binary]) =>
+      path.join(dir, `${bundle}.app`, 'Contents', 'MacOS', binary)))
+  }
+  // Linux：发行版包（google-chrome / chromium）、微软官方包（microsoft-edge）与 snap
+  return [
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/microsoft-edge',
+    '/usr/bin/microsoft-edge-stable',
+    '/snap/bin/chromium'
+  ]
+}
 
-function findBrowser() {
+/**
+ * 找可用的打包器：CRX_BROWSER 优先，其次按平台的默认候选。
+ * platform 与 exists 均可注入，便于在没装浏览器的开发机 / CI 上验证挑选逻辑。
+ */
+export function findBrowser(platform = process.platform, exists = fs.existsSync) {
   if (process.env.CRX_BROWSER) {
-    if (!fs.existsSync(process.env.CRX_BROWSER)) {
+    if (!exists(process.env.CRX_BROWSER)) {
       throw new Error(`CRX_BROWSER 指定的打包器不存在：${process.env.CRX_BROWSER}`)
     }
     return process.env.CRX_BROWSER
   }
-  const found = BROWSER_CANDIDATES.find((p) => fs.existsSync(p))
+  const found = browserCandidatesFor(platform).find((p) => exists(p))
   if (!found) {
     throw new Error(
       '未找到 Chrome / Edge 可执行文件。请安装其中之一，或用 CRX_BROWSER 指定打包器路径。\n' +
@@ -136,9 +172,12 @@ function main() {
   console.log('\n安装方式：开发者模式下把 .crx 拖入 chrome://extensions/ ；Edge 亦可在扩展页直接拖入。')
 }
 
-try {
-  main()
-} catch (error) {
-  console.error(`打包扩展失败：${error instanceof Error ? error.message : String(error)}`)
-  process.exit(1)
+// 只有直接执行本文件才跑 main()：被单测 import 时不能真的去 spawn 浏览器或 process.exit
+if (process.argv[1] && import.meta.url === new URL('file://' + process.argv[1].replace(/\\/g, '/')).href) {
+  try {
+    main()
+  } catch (error) {
+    console.error(`打包扩展失败：${error instanceof Error ? error.message : String(error)}`)
+    process.exitCode = 1
+  }
 }

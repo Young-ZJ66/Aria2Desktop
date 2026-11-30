@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { describe, it, expect, beforeEach, vi } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 
 const h = vi.hoisted(() => {
   const state = {
@@ -641,6 +641,36 @@ describe('/api/status 与任务端点', () => {
     expect(json(res)).toMatchObject({ ok: false, code: 'engine_unavailable' })
   })
 
+  it('remove 需要 tasks:delete：只有 tasks:control 的 token 被拒', async () => {
+    h.state.tokens = [makeTokenRecord(['tasks:read', 'tasks:control'])]
+    await makeServer()
+    const res = await call({ method: 'POST', url: '/api/task', headers: tokenHeaders(TOKEN) }, { action: 'remove', gid: 'g1' })
+    expect(res.status).toBe(403)
+    expect(json(res)).toMatchObject({ code: 'insufficient_scope' })
+    expect(h.state.logs.warn.some((line) => line.includes('tasks:delete'))).toBe(true)
+    expect(h.state.rpcCalls).toHaveLength(0)
+  })
+
+  it('带 tasks:delete 的 token 可以 remove', async () => {
+    h.state.tokens = [makeTokenRecord(['tasks:read', 'tasks:delete'])]
+    h.state.rpcPlan = { 'aria2.remove': 'OK', 'aria2.removeDownloadResult': 'OK' }
+    await makeServer()
+    const res = await call({ method: 'POST', url: '/api/task', headers: tokenHeaders(TOKEN) }, { action: 'remove', gid: 'g1' })
+    expect(res.status).toBe(200)
+    expect(json(res)).toEqual({ ok: true })
+    expect(h.state.rpcCalls.map((row) => row.method)).toEqual(['aria2.remove', 'aria2.removeDownloadResult'])
+  })
+
+  it('pause 仍然只需要 tasks:control', async () => {
+    h.state.tokens = [makeTokenRecord(['tasks:control'])]
+    h.state.rpcPlan = { 'aria2.pause': 'OK' }
+    await makeServer()
+    const res = await call({ method: 'POST', url: '/api/task', headers: tokenHeaders(TOKEN) }, { action: 'pause', gid: 'g1' })
+    expect(res.status).toBe(200)
+    expect(json(res)).toEqual({ ok: true })
+    expect(h.state.rpcCalls.map((row) => row.method)).toEqual(['aria2.pause'])
+  })
+
   it('用密钥调 /api/unpair 时明确告知没有可撤销的 token', async () => {
     await makeServer()
     const res = await call({ method: 'POST', url: '/api/unpair', headers: authHeaders() })
@@ -846,7 +876,9 @@ describe('/api/mcp JSON-RPC', () => {
     )
     const result = json(res).result as { content: Array<{ text: string }>; isError?: boolean }
     expect(result.isError).toBe(true)
-    expect(result.content[0]?.text).toContain('Unknown tool')
+    // 未注册的工具会在 scope 表处就被拦下（mcp.ts），到不了 dispatch 的 default 分支，
+    // 因此文案可能是 "has no registered scope" 而不是 "Unknown tool"——两者都必须是 isError
+    expect(result.content[0]?.text).toMatch(/Unknown tool|no registered scope/)
   })
 
   it('破坏性工具缺 confirm 时拒绝执行并提示先问用户', async () => {
@@ -963,7 +995,8 @@ describe('/api/pair 配对', () => {
     const body = json(res) as Record<string, unknown>
     expect(String(body.token)).toMatch(/^ext_[A-Za-z0-9_-]{43}$/)
     expect(body.secret).toBeUndefined()
-    expect(body.scopes).toEqual(['download:add', 'tasks:read', 'tasks:control', 'stream:control'])
+    // 中1/低6：默认令牌只给最小 scope，tasks:control / tasks:delete 都不在默认集合里
+    expect(body.scopes).toEqual(['download:add', 'tasks:read', 'stream:control'])
     expect(body.port).toBe(6800)
     expect(body.extensionId).toBe(EXTENSION_ID)
     expect(h.state.added[0]).toMatchObject({ extensionId: EXTENSION_ID, extensionName: '测试扩展' })
@@ -979,6 +1012,63 @@ describe('/api/pair 配对', () => {
     expect(options.detail).toContain('bad name')
     expect(options.detail).toContain(EXTENSION_ID)
     expect(options.detail).toContain('2.1.0')
+  })
+
+  it('确认框列出本次实际签发的权限，而不是会夸大的固定文案', async () => {
+    await makeServer()
+    await call({ method: 'POST', url: '/api/pair', headers: { origin: EXTENSION_ORIGIN } }, { name: '测试扩展' })
+    const options = h.state.dialogCalls[0] as { detail: string }
+    expect(options.detail).toContain('允许后该扩展可以：添加下载任务、查看任务列表、发起流媒体下载。')
+    // 默认 token 不含 tasks:delete；旧文案"可以新建下载"既不完整也不对应实际 scope
+    expect(options.detail).not.toContain('可以：新建下载')
+  })
+
+  describe('扩展 ID 白名单', () => {
+    const ALLOWED_IDS = 'ARIA2_EXTENSION_ALLOWED_IDS'
+    const ALLOW_UNLISTED = 'ARIA2_EXTENSION_ALLOW_UNLISTED'
+    let savedAllowed: string | undefined
+    let savedUnlisted: string | undefined
+
+    beforeEach(() => {
+      savedAllowed = process.env[ALLOWED_IDS]
+      savedUnlisted = process.env[ALLOW_UNLISTED]
+      delete process.env[ALLOWED_IDS]
+      delete process.env[ALLOW_UNLISTED]
+    })
+
+    afterEach(() => {
+      if (savedAllowed === undefined) delete process.env[ALLOWED_IDS]
+      else process.env[ALLOWED_IDS] = savedAllowed
+      if (savedUnlisted === undefined) delete process.env[ALLOW_UNLISTED]
+      else process.env[ALLOW_UNLISTED] = savedUnlisted
+    })
+
+    it('配置白名单后名单外的扩展被拒绝，且不弹确认框、不写 token', async () => {
+      process.env[ALLOWED_IDS] = 'b'.repeat(32)
+      await makeServer()
+      const res = await call({ method: 'POST', url: '/api/pair', headers: { origin: EXTENSION_ORIGIN } }, { name: '测试扩展' })
+      expect(res.status).toBe(403)
+      expect(json(res)).toMatchObject({ ok: false, code: 'extension_not_allowed' })
+      expect(h.state.dialogCalls).toHaveLength(0)
+      expect(h.state.added).toHaveLength(0)
+    })
+
+    it('白名单内的扩展正常配对', async () => {
+      process.env[ALLOWED_IDS] = 'b'.repeat(32) + ',' + EXTENSION_ID
+      await makeServer()
+      const res = await call({ method: 'POST', url: '/api/pair', headers: { origin: EXTENSION_ORIGIN } }, { name: '测试扩展' })
+      expect(res.status).toBe(200)
+      expect(h.state.added).toHaveLength(1)
+    })
+
+    it('显式打开放行开关时允许名单外的扩展（unpacked 开发模式）', async () => {
+      process.env[ALLOWED_IDS] = 'b'.repeat(32)
+      process.env[ALLOW_UNLISTED] = '1'
+      await makeServer()
+      const res = await call({ method: 'POST', url: '/api/pair', headers: { origin: EXTENSION_ORIGIN } }, { name: '测试扩展' })
+      expect(res.status).toBe(200)
+      expect(h.state.added).toHaveLength(1)
+    })
   })
 
   it('GET /api/pair 回 405', async () => {

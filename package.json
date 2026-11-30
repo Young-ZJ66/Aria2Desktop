@@ -1,6 +1,6 @@
 {
   "name": "aria2-desktop",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "description": "集成 Aria2 引擎的现代化桌面下载管理器",
   "main": "dist/electron/electron/main.js",
   "author": "Young-ZJ66",
@@ -15,20 +15,20 @@
     "build": "npm run build:vue && npm run build:electron && node scripts/verify-resources.mjs",
     "build:vue": "vite build",
     "build:electron": "tsc -p tsconfig.electron.json",
-    "dist": "npm run build && electron-builder",
-    "dist:win": "npm run build && electron-builder --win",
+    "dist": "npm run build && electron-builder --publish never",
+    "dist:win": "npm run build && node scripts/verify-engine.mjs win32 x64 && electron-builder --win --publish never",
     "dist:win64": "npm run dist:win64:prepare && npm run dist:win64:nsis && npm run dist:win64:portable",
     "dist:win64:prepare": "npm run build && node scripts/verify-engine.mjs win32 x64",
-    "dist:win64:nsis": "electron-builder --win --x64 --config.win.target=nsis --config.win.artifactName=\"Aria2Desktop-${version}-x64-Setup.${ext}\"",
-    "dist:win64:portable": "electron-builder --win --x64 --config.win.target=zip --config.win.artifactName=\"Aria2Desktop-${version}-x64-portable.${ext}\"",
+    "dist:win64:nsis": "electron-builder --win --x64 --publish never --config.win.target=nsis --config.win.artifactName=\"Aria2Desktop-${version}-x64-Setup.${ext}\"",
+    "dist:win64:portable": "electron-builder --win --x64 --publish never --config.win.target=zip --config.win.artifactName=\"Aria2Desktop-${version}-x64-portable.${ext}\"",
     "dist:win32": "npm run dist:win32:prepare && npm run dist:win32:nsis && npm run dist:win32:portable",
     "dist:win32:prepare": "npm run build && node scripts/verify-engine.mjs win32 ia32",
-    "dist:win32:nsis": "electron-builder --win --ia32 --config.win.target=nsis --config.win.artifactName=\"Aria2Desktop-${version}-x86-Setup.${ext}\"",
-    "dist:win32:portable": "electron-builder --win --ia32 --config.win.target=zip --config.win.artifactName=\"Aria2Desktop-${version}-x86-portable.${ext}\"",
+    "dist:win32:nsis": "electron-builder --win --ia32 --publish never --config.win.target=nsis --config.win.artifactName=\"Aria2Desktop-${version}-x86-Setup.${ext}\"",
+    "dist:win32:portable": "electron-builder --win --ia32 --publish never --config.win.target=zip --config.win.artifactName=\"Aria2Desktop-${version}-x86-portable.${ext}\"",
     "dist:win-all": "npm run dist:win64 && npm run dist:win32",
-    "dist:mac": "npm run build && node scripts/verify-engine.mjs darwin x64 && node scripts/verify-engine.mjs darwin arm64 && electron-builder --mac",
-    "dist:linux": "npm run build && node scripts/verify-engine.mjs linux x64 && electron-builder --linux --x64",
-    "dist:linux:arm64": "npm run build && node scripts/verify-engine.mjs linux arm64 && electron-builder --linux --arm64",
+    "dist:mac": "npm run build && node scripts/verify-engine.mjs darwin x64 && node scripts/verify-engine.mjs darwin arm64 && electron-builder --mac --publish never",
+    "dist:linux": "npm run build && node scripts/verify-engine.mjs linux x64 && electron-builder --linux --x64 --publish never",
+    "dist:linux:arm64": "npm run build && node scripts/verify-engine.mjs linux arm64 && electron-builder --linux --arm64 --publish never",
     "pack:extension": "node scripts/pack-extension-crx.mjs",
     "pack:extension-zip": "node scripts/pack-extension-zip.mjs",
     "pack:extension-firefox": "node scripts/pack-extension-firefox.mjs",
@@ -44,9 +44,11 @@
     "preview": "vite preview",
     "test": "vitest",
     "test:run": "vitest run",
+    "test:coverage": "vitest run --coverage",
     "typecheck": "tsc -p tsconfig.electron.json --noEmit && tsc -p tsconfig.test.json && vue-tsc -p tsconfig.json --noEmit",
     "typecheck:vue": "vue-tsc -p tsconfig.json --noEmit",
-    "lint": "eslint . --ext .vue,.js,.jsx,.cjs,.mjs,.ts,.tsx,.cts,.mts --fix --ignore-pattern .gitignore"
+    "lint": "eslint . --ext .vue,.js,.jsx,.cjs,.mjs,.ts,.tsx,.cts,.mts",
+    "lint:fix": "eslint . --ext .vue,.js,.jsx,.cjs,.mjs,.ts,.tsx,.cts,.mts --fix"
   },
   "dependencies": {
     "electron-log": "^5.4.4",
@@ -123,12 +125,10 @@
     "files": [
       "dist/**/*",
       "!dist/vue/**/*.map",
-      "node_modules/**/*",
-      "build/**/*"
+      "node_modules/**/*"
     ],
     "asarUnpack": [
-      "dist/vue/**/*",
-      "build/**/*"
+      "dist/vue/**/*"
     ],
     "extraResources": [
       {

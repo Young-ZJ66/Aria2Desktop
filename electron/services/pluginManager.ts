@@ -12,8 +12,18 @@
  * 因此插件仍应视为"与本机用户等权的代码"，权限裁剪（permissions）用于
  * 防误操作与最小权限，不构成对恶意插件的完整防护。请安装可信来源的插件。
  *
+ * 在此基础上还有三道纵深防御（都不改变上面的信任模型，只降低误用与投毒成本）：
+ * 1. worker 进程只继承显式白名单环境变量（PATH/TEMP 等），不传 process.env 全量，
+ *    避免把代理凭据、CI token、NODE_OPTIONS（可注入 --require）交给插件代码；
+ * 2. 进程内 vm 不注入宿主内建对象（Object/Function 等由 vm 上下文自带），桥接
+ *    函数去原型并冻结，且用 codeGeneration 关闭 eval/new Function/WebAssembly；
+ * 3. 本地插件目录加载时复验 .market.json 记录的 SHA-256 与发布者 Ed25519 签名，
+ *    缺失或校验失败默认禁用（内置插件、未打包开发环境、开发者模式按明确规则豁免，
+ *    见 verifyLocalPluginTrust；旁路与限制写在 docs/plugin-development.md）。
+ *
  * 单测环境（无 Electron utilityProcess）会自动回退到进程内 vm，便于测试
- * 启用/停用/卸载的状态一致性；这不影响生产隔离。
+ * 启用/停用/卸载的状态一致性；这不影响生产隔离。生产构建里如果 pluginHost.js
+ * 缺失，插件会直接进入 error 状态，不会静默退回主进程 vm。
  */
 
 import { app, Notification, utilityProcess } from 'electron'
@@ -68,6 +78,94 @@ const LEGACY_BUILTIN_PLUGINS: Array<{ dir: string; id: string }> = [
 // 本文件日志文案自带 [PluginManager] / [Plugin:<id>] 前缀（含动态插件名，无法用固定 scope），
 // 故 scope 传空避免前缀重复
 const logger = createLogger('')
+
+/** utilityProcess 只继承这些环境变量（比较时统一转大写，兼容 Windows 大小写） */
+const WORKER_ENV_ALLOWLIST = new Set([
+  'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP',
+  'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA',
+  'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ'
+])
+
+/**
+ * 构造插件 worker 的环境变量（高2）。
+ *
+ * 绝不 `{ ...process.env }`：那会把代理凭据、CI token、`NODE_OPTIONS`
+ * （可注入 `--require` 预加载任意代码）等一并交给插件进程。这里只放运行
+ * Node/Electron 必需、且不含机密的路径类变量；需要新变量时必须显式加入白名单。
+ */
+function buildWorkerEnv(): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const [key, value] of Object.entries(process.env)) {
+    if (typeof value !== 'string' || value.length === 0) continue
+    if (WORKER_ENV_ALLOWLIST.has(key.toUpperCase())) env[key] = value
+  }
+  return env
+}
+
+/** 去掉函数的宿主原型并冻结：插件拿不到 fn.constructor 反查宿主 realm */
+function isolateFunction<T>(fn: T): T {
+  if (typeof fn === 'function') {
+    Object.setPrototypeOf(fn, null)
+    Object.freeze(fn)
+  }
+  return fn
+}
+
+/** 用空原型对象承载桥接 API 并冻结，避免插件顺着原型链摸到宿主对象 */
+function isolateObject<T extends Record<string, unknown>>(source: T): T {
+  const target = Object.create(null) as Record<string, unknown>
+  for (const key of Object.keys(source)) target[key] = source[key]
+  return Object.freeze(target) as T
+}
+
+/** 沙箱里暴露的 thenable（只保留 then/catch/finally，不暴露宿主 Promise 原型） */
+interface PluginThenable {
+  then: (onFulfilled?: (value: unknown) => unknown, onRejected?: (reason: unknown) => unknown) => PluginThenable
+  catch: (onRejected?: (reason: unknown) => unknown) => PluginThenable
+  finally: (onFinally?: () => void) => PluginThenable
+}
+
+function wrapThenable(promise: Promise<unknown>): PluginThenable {
+  return {
+    then(onFulfilled, onRejected) {
+      return wrapThenable(promise.then(onFulfilled, onRejected))
+    },
+    catch(onRejected) {
+      return wrapThenable(promise.catch(onRejected))
+    },
+    finally(onFinally) {
+      return wrapThenable(promise.finally(onFinally))
+    }
+  }
+}
+
+/** 把 aria2 桥接方法逐个包成去原型函数 + thenable 返回值 */
+function wrapAria2Api(api: PluginContext['aria2']): Record<string, unknown> {
+  const source = api as unknown as Record<string, (...args: never[]) => Promise<unknown>>
+  const wrapped: Record<string, unknown> = {}
+  for (const method of ['getGlobalStat', 'getActiveTasks', 'getWaitingTasks', 'getStoppedTasks', 'addUri', 'pause', 'unpause', 'remove'] as const) {
+    const fn = source[method]
+    if (typeof fn !== 'function') continue
+    wrapped[method] = isolateFunction((...args: never[]) => wrapThenable(fn.apply(api, args)))
+  }
+  return wrapped
+}
+
+/** 计算升级时新增的权限（旧清单没有、新清单有） */
+function diffPermissions(previous: readonly string[] = [], next: readonly string[] = []): string[] {
+  const before = new Set(previous.map(item => String(item)))
+  return next.map(item => String(item)).filter(item => item !== '' && !before.has(item))
+}
+
+/** .market.json 内容（installFromRegistry 写入，加载时复验） */
+interface MarketMetadata {
+  id?: string
+  publisher?: string | null
+  signature?: string | null
+  sha256?: string | null
+  installedAt?: string
+  developerMode?: boolean
+}
 
 /**
  * 构造提供给插件的设置快照。
@@ -397,7 +495,18 @@ export class PluginManager {
       throw new Error(`Duplicate plugin id: ${manifest.id}`)
     }
 
-    const enabled = !disabledList.has(manifest.id)
+    // 本地目录来源校验（中2）：只有通过 .market.json 复验的插件才允许自动启用。
+    // 校验失败不改写用户的停用列表以外的状态，但必须落盘，否则下次启动又会尝试激活。
+    const trust = this.verifyLocalPluginTrust(pluginPath, manifest)
+    let enabled = !disabledList.has(manifest.id)
+    let trustError: string | undefined
+    if (enabled && !trust.ok) {
+      enabled = false
+      trustError = `插件来源校验失败：${trust.reason}`
+      disabledList.add(manifest.id)
+      this.saveDisabledList(disabledList)
+      logger.warn(`[PluginManager] 插件来源校验失败，已默认禁用 "${manifest.id}": ${trust.reason}`)
+    }
 
     this.plugins.set(manifest.id, {
       manifest,
@@ -406,6 +515,7 @@ export class PluginManager {
       path: pluginPath,
       workerReady: false,
       status: enabled ? 'stopped' : 'disabled',
+      error: trustError,
       restarts: 0,
       stopping: false,
       generation: 0
@@ -442,9 +552,10 @@ export class PluginManager {
     }
     const workerPath = path.join(__dirname, '..', 'workers', 'pluginHost.js')
     if (!fs.existsSync(workerPath)) {
-      // 编译产物缺失时退回 vm，保证开发环境仍可运行
-      logger.warn('[PluginManager] pluginHost.js not found, falling back to in-process vm')
-      this.activateWithVm(pluginId, plugin)
+      // 低6：绝不静默退回主进程 vm。pluginHost.js 缺失说明安装包损坏或构建不完整，
+      // 此时把插件代码放进主进程执行等于让插件与主进程同权（vm 非安全边界），
+      // 风险远大于"插件不可用"；宁可报错让用户重装/重新构建。
+      this.markPluginError(plugin, 'pluginHost.js 缺失：已拒绝在进程内执行插件代码（请重新安装或重新构建）')
       return
     }
     const code = fs.readFileSync(mainPath, 'utf-8')
@@ -463,7 +574,7 @@ export class PluginManager {
     try {
       child = utilityProcess.fork(workerPath, [], {
         serviceName: `Aria2Desktop Plugin: ${plugin.manifest.name}`,
-        env: { ...process.env }
+        env: buildWorkerEnv()
       }) as unknown as PluginWorker
     } catch (error) {
       this.markPluginError(plugin, `Failed to start plugin process: ${String(error)}`)
@@ -882,43 +993,43 @@ export class PluginManager {
   /** 在 vm 上下文中执行插件代码（vm 非安全边界，插件视为可信代码，见文件头说明） */
   private executeInSandbox(code: string, context: PluginContext, pluginId: string): PluginInstance {
     const timerFns = this.createTrackedTimerFns(pluginId)
+    // 沙箱加固（高2）：不注入宿主内建对象。注入 global.Object / global.Function 等于
+    // 把主进程的 Function 构造器递给插件——`({}).constructor.constructor('return process')()`
+    // 就能拿到主进程对象。这里只提供数据与桥接函数，内建对象由 vm 上下文自带；
+    // 桥接函数去原型并冻结，避免插件用 fn.constructor 反查宿主 realm。
+    const consoleBridge = isolateObject({
+      log: isolateFunction((...args: unknown[]) => context.console.log(...args)),
+      warn: isolateFunction((...args: unknown[]) => context.console.warn(...args)),
+      error: isolateFunction((...args: unknown[]) => context.console.error(...args))
+    })
+    const moduleShim = Object.create(null) as { exports: Record<string, unknown> }
+    moduleShim.exports = Object.create(null) as Record<string, unknown>
     const sandbox = {
-      module: { exports: {} as Record<string, unknown> },
-      exports: {} as Record<string, unknown>,
-      console: context.console,
-      setTimeout: timerFns.setTimeout,
-      clearTimeout: timerFns.clearTimeout,
-      setInterval: timerFns.setInterval,
-      clearInterval: timerFns.clearInterval,
-      Date: global.Date,
-      Math: global.Math,
-      JSON: global.JSON,
-      Promise: global.Promise,
-      Array: global.Array,
-      Object: global.Object,
-      String: global.String,
-      Number: global.Number,
-      Boolean: global.Boolean,
-      RegExp: global.RegExp,
-      Error: global.Error,
-      TypeError: global.TypeError,
-      RangeError: global.RangeError,
-      URIError: global.URIError,
-      SyntaxError: global.SyntaxError,
-      parseInt: global.parseInt,
-      parseFloat: global.parseFloat,
-      isNaN: global.isNaN,
-      isFinite: global.isFinite,
-      encodeURIComponent: global.encodeURIComponent,
-      decodeURIComponent: global.decodeURIComponent,
-      // 注入插件 API
-      aria2: context.aria2,
-      settings: context.settings,
-      notify: context.notify
+      module: moduleShim,
+      exports: Object.create(null) as Record<string, unknown>,
+      console: consoleBridge,
+      setTimeout: isolateFunction(timerFns.setTimeout),
+      clearTimeout: isolateFunction(timerFns.clearTimeout),
+      setInterval: isolateFunction(timerFns.setInterval),
+      clearInterval: isolateFunction(timerFns.clearInterval),
+      // 注入插件 API：返回的 Promise 一律包成去原型 thenable，不泄漏宿主 Promise
+      aria2: isolateObject(wrapAria2Api(context.aria2)),
+      settings: isolateObject({
+        // vm 路径的 settings.get 历史上是同步的（直接读脱敏快照），保持同步：
+        // 插件可以 var dir = settings.get('download') 直接取值；写成 Promise 会让
+        // 老插件拿到 thenable 对象（dir.dir === undefined）。需要异步写法的插件用
+        // await settings.get(...) 同样成立——await 对同步值会立即 resolve。
+        get: isolateFunction((key: unknown) => context.settings.get(String(key)))
+      }),
+      notify: isolateObject({
+        send: isolateFunction((title: unknown, body: unknown) => context.notify.send(String(title ?? ''), String(body ?? '')))
+      })
     }
 
     const script = new vm.Script(code, { filename: 'plugin' })
-    const vmContext = vm.createContext(sandbox)
+    // codeGeneration 关闭 eval / new Function / WebAssembly：动态代码生成是逃逸链第一步，
+    // 插件入口是普通 JS，不需要在运行时生成代码。
+    const vmContext = vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: false } })
     // 同步执行超时：插件入口里的死循环会冻结整个主进程（窗口无响应、下载也停摆）。
     // vm 的 timeout 能中断同步脚本；插件仍被视为可信代码（vm 非安全边界），
     // 这里只防"写错的插件拖垮应用"，不承诺抵御恶意代码。
@@ -974,9 +1085,15 @@ export class PluginManager {
       const timer = setTimeout(() => controller.abort(), 20000)
       let response: Response
       try {
-        response = await fetch(url, { signal: controller.signal, redirect: 'follow' })
+        // 低1：插件包是即将执行的代码，重定向必须由我们自己判断。跟随 3xx 等于把
+        // "HTTPS 且 sha256 已固定"的下载地址交给远端再跳一次（可跳到 http/私网），
+        // 这里固定 manual，3xx 一律拒绝，由发布者直接给出最终地址。
+        response = await fetch(url, { signal: controller.signal, redirect: 'manual' })
       } finally {
         clearTimeout(timer)
+      }
+      if (response.status >= 300 && response.status < 400) {
+        return { success: false, error: 'REDIRECT_NOT_ALLOWED' }
       }
       if (!response.ok) return { success: false, error: `HTTP_${response.status}` }
       const lengthHeader = Number(response.headers.get('content-length') || 0)
@@ -1045,6 +1162,8 @@ export class PluginManager {
         fs.writeFileSync(path.join(tempPath, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf-8')
         fs.writeFileSync(path.join(tempPath, mainName), buffer)
         fs.writeFileSync(path.join(tempPath, '.market.json'), JSON.stringify({
+          // 加载时用 id + sha256 + signature 复验来源（见 verifyLocalPluginTrust）
+          id,
           publisher: entry.publisher ?? null,
           signature: entry.signature ?? null,
           sha256: expected,
@@ -1097,6 +1216,17 @@ export class PluginManager {
         // 用户确认权限后再手动启用，避免"装完即运行"。
         disabledList.add(id)
       }
+      // 中3：升级时新增权限必须重新确认——旧版本只申请 notify，新版本偷偷加上
+      // aria2:write 就能借"自动升级"扩大权限。强制停用并在返回值里给出明确提示。
+      const expandedPermissions = alreadyExists && existing
+        ? diffPermissions(existing.manifest.permissions ?? [], manifest.permissions ?? [])
+        : []
+      if (expandedPermissions.length > 0) {
+        disabledList.add(id)
+        const note = `PERMISSIONS_EXPANDED:${expandedPermissions.join(',')}`
+        warning = warning ? `${warning};${note}` : note
+        logger.warn(`[PluginManager] 升级新增权限，已停用等待用户确认: ${id} (${expandedPermissions.join(', ')})`)
+      }
       this.saveDisabledList(disabledList)
 
       // loadPlugin 会按 disabledPlugins 状态决定是否激活；不要再调用 enable()，
@@ -1116,6 +1246,65 @@ export class PluginManager {
       logger.error('[PluginManager] installFromRegistry failed:', error)
       return { success: false, error: error instanceof Error ? error.message : 'INSTALL_FAILED' }
     }
+  }
+
+  /**
+   * 本地插件目录来源复验（中2）。
+   *
+   * 市场安装会把 id / sha256 / signature 写进插件目录的 .market.json；用户手工
+   * 拷进来的目录、或装完后被改过的入口文件，都没有可验证的来源记录。加载时：
+   * 1. 入口文件 SHA-256 必须与 .market.json 一致（挡住"装完再改本地文件"）；
+   * 2. 有签名时用可信发布者公钥验 Ed25519；没签名一律拒绝；
+   * 3. 失败时调用方（registerPlugin）会强制禁用并写停用列表，不会激活。
+   *
+   * 明确豁免（都在文档里写清）：
+   * - 内置插件：seedBuiltinPlugins 从应用资源复制，安装包自身签名负责完整性；
+   * - 未打包开发环境（app.isPackaged !== true）：本地调试插件通常没有市场元数据；
+   * - 开发者模式（settings.pluginMarket.developerMode）：跳过签名但仍校验哈希。
+   */
+  private verifyLocalPluginTrust(pluginPath: string, manifest: PluginManifest): { ok: boolean; reason?: string } {
+    const pluginId = manifest.id
+    const seeded = this.store.get('seededBuiltinPlugins') as string[] | undefined
+    if (Array.isArray(seeded) && seeded.includes(pluginId)) return { ok: true }
+    if (app.isPackaged !== true) return { ok: true }
+
+    const settings = getSettingsFresh()
+    const developerMode = settings.pluginMarket?.developerMode === true
+    const metaPath = path.join(pluginPath, '.market.json')
+    if (!fs.existsSync(metaPath)) return { ok: false, reason: 'MISSING_MARKET_METADATA' }
+    let meta: MarketMetadata
+    try {
+      meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8')) as MarketMetadata
+    } catch {
+      return { ok: false, reason: 'INVALID_MARKET_METADATA' }
+    }
+    if (!meta || typeof meta !== 'object') return { ok: false, reason: 'INVALID_MARKET_METADATA' }
+    if (meta.id && String(meta.id) !== pluginId) return { ok: false, reason: 'PLUGIN_ID_MISMATCH' }
+
+    const expected = String(meta.sha256 || '').toLowerCase()
+    if (!/^[a-f0-9]{64}$/.test(expected)) return { ok: false, reason: 'MISSING_CHECKSUM' }
+    const mainFile = path.basename(manifest.main || 'index.js')
+    let buffer: Buffer
+    try {
+      buffer = fs.readFileSync(path.join(pluginPath, mainFile))
+    } catch {
+      return { ok: false, reason: 'ENTRY_UNREADABLE' }
+    }
+    const actual = crypto.createHash('sha256').update(buffer).digest('hex')
+    if (actual !== expected) return { ok: false, reason: 'CHECKSUM_MISMATCH' }
+
+    if (meta.developerMode === true || developerMode) {
+      logger.warn(`[PluginManager] 开发者模式：跳过插件签名复验 ${pluginId}`)
+      return { ok: true }
+    }
+    const signature = typeof meta.signature === 'string' ? meta.signature : ''
+    if (!signature) return { ok: false, reason: 'SIGNATURE_REQUIRED' }
+    const configured = (settings.trustedPluginPublishers ?? []).map(key => String(key || '').trim()).filter(Boolean)
+    const publishers = configured.length > 0 ? configured : [...DEFAULT_TRUSTED_PLUGIN_PUBLISHERS]
+    if (!publishers.some(publicKey => this.verifyPluginSignature(buffer, signature, publicKey))) {
+      return { ok: false, reason: 'SIGNATURE_INVALID' }
+    }
+    return { ok: true }
   }
 
   /**

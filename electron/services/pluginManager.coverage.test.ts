@@ -420,7 +420,7 @@ describe('worker 激活的拒绝与降级', () => {
     expect(String(plugin.error)).toContain('Entry file not found: missing.js')
   })
 
-  it('编译产物缺失时回退到进程内 vm', () => {
+  it('编译产物缺失时拒绝执行插件（不回退到主进程 vm）', () => {
     installWorkerProcess()
     holder.workerHostMissing = true
     writePlugin({ code: 'module.exports = { onActivate() {} }' })
@@ -430,9 +430,11 @@ describe('worker 激活的拒绝与降级', () => {
     manager.loadAll()
 
     const plugin = managed(manager)
-    expect(plugin.status).toBe('running')
+    expect(plugin.status).toBe('error')
+    expect(String(plugin.error)).toContain('pluginHost.js 缺失')
     expect(plugin.worker).toBeUndefined()
-    expect(logText('warn')).toContain('falling back to in-process vm')
+    expect(holder.workers).toHaveLength(0)
+    expect(logText('warn')).not.toContain('falling back to in-process vm')
   })
 
   it('启动子进程抛错时标记错误', () => {
@@ -1335,5 +1337,148 @@ describe('运行时残留分支', () => {
     expect(() => manager.shutdown()).not.toThrow()
 
     expect(timers.size).toBe(0)
+  })
+})
+
+describe('本地插件来源校验（中2：.market.json 复验）', () => {
+  const keyPair = crypto.generateKeyPairSync('ed25519')
+  const trustedPublicKey = keyPair.publicKey.export({ type: 'spki', format: 'pem' }).toString()
+
+  function writeMarket(dir: string, meta: Record<string, unknown>): void {
+    realFs.writeFileSync(path.join(dir, '.market.json'), JSON.stringify(meta), 'utf8')
+  }
+
+  function marketMeta(code: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      id: 'demo',
+      sha256: crypto.createHash('sha256').update(Buffer.from(code, 'utf8')).digest('hex'),
+      ...extra
+    }
+  }
+
+  it('未打包开发环境不要求市场元数据（本地调试旁路）', () => {
+    holder.isPackaged = false
+    writePlugin({ code: 'module.exports = { onActivate() {} }' })
+    const manager = new PluginManager(makeStore().store)
+    manager.loadAll()
+    expect(managed(manager).status).toBe('running')
+  })
+
+  it('打包环境缺少 .market.json 时禁用并落盘停用列表', () => {
+    holder.isPackaged = true
+    writePlugin({ code: 'module.exports = { onActivate() {} }' })
+    const { store, data } = makeStore()
+    const manager = new PluginManager(store)
+    manager.loadAll()
+
+    const plugin = managed(manager)
+    expect(plugin.enabled).toBe(false)
+    expect(plugin.status).toBe('disabled')
+    expect(String(plugin.error)).toContain('MISSING_MARKET_METADATA')
+    expect(data.get('disabledPlugins')).toEqual(['demo'])
+    expect(logText('warn')).toContain('插件来源校验失败')
+  })
+
+  it('入口哈希与 .market.json 不一致时禁用', () => {
+    holder.isPackaged = true
+    const dir = writePlugin({ code: 'module.exports = {}' })
+    writeMarket(dir, { id: 'demo', sha256: '0'.repeat(64) })
+    const manager = new PluginManager(makeStore().store)
+    manager.loadAll()
+    expect(String(managed(manager).error)).toContain('CHECKSUM_MISMATCH')
+  })
+
+  it('哈希正确但缺少签名时禁用', () => {
+    holder.isPackaged = true
+    const code = 'module.exports = {}'
+    const dir = writePlugin({ code })
+    writeMarket(dir, marketMeta(code))
+    const manager = new PluginManager(makeStore().store)
+    manager.loadAll()
+    expect(String(managed(manager).error)).toContain('SIGNATURE_REQUIRED')
+  })
+
+  it('可信发布者签名有效时正常启用', () => {
+    holder.isPackaged = true
+    holder.settings = { ...holder.settings, trustedPluginPublishers: [trustedPublicKey] }
+    const code = 'module.exports = { onActivate() {} }'
+    const dir = writePlugin({ code })
+    const signature = crypto.sign(null, Buffer.from(code, 'utf8'), keyPair.privateKey).toString('base64')
+    writeMarket(dir, marketMeta(code, { signature }))
+
+    const manager = new PluginManager(makeStore().store)
+    manager.loadAll()
+
+    const plugin = managed(manager)
+    expect(plugin.enabled).toBe(true)
+    expect(plugin.status).toBe('running')
+    expect(plugin.error).toBeUndefined()
+  })
+
+  it('签名无法被可信公钥验证时禁用', () => {
+    holder.isPackaged = true
+    holder.settings = { ...holder.settings, trustedPluginPublishers: [trustedPublicKey] }
+    const code = 'module.exports = {}'
+    const dir = writePlugin({ code })
+    const other = crypto.generateKeyPairSync('ed25519')
+    const signature = crypto.sign(null, Buffer.from(code, 'utf8'), other.privateKey).toString('base64')
+    writeMarket(dir, marketMeta(code, { signature }))
+
+    const manager = new PluginManager(makeStore().store)
+    manager.loadAll()
+    expect(String(managed(manager).error)).toContain('SIGNATURE_INVALID')
+  })
+
+  it('元数据 id 与 manifest 不一致时禁用', () => {
+    holder.isPackaged = true
+    const code = 'module.exports = {}'
+    const dir = writePlugin({ code })
+    writeMarket(dir, marketMeta(code, { id: 'other-plugin' }))
+    const manager = new PluginManager(makeStore().store)
+    manager.loadAll()
+    expect(String(managed(manager).error)).toContain('PLUGIN_ID_MISMATCH')
+  })
+
+  it('.market.json 不是合法 JSON 时禁用', () => {
+    holder.isPackaged = true
+    const dir = writePlugin({ code: 'module.exports = {}' })
+    realFs.writeFileSync(path.join(dir, '.market.json'), '{not json', 'utf8')
+    const manager = new PluginManager(makeStore().store)
+    manager.loadAll()
+    expect(String(managed(manager).error)).toContain('INVALID_MARKET_METADATA')
+  })
+
+  it('开发者模式跳过签名但仍校验哈希', () => {
+    holder.isPackaged = true
+    holder.settings = { ...holder.settings, pluginMarket: { developerMode: true } }
+    const code = 'module.exports = { onActivate() {} }'
+    const dir = writePlugin({ code })
+    writeMarket(dir, marketMeta(code))
+
+    const manager = new PluginManager(makeStore().store)
+    manager.loadAll()
+
+    const plugin = managed(manager)
+    expect(plugin.enabled).toBe(true)
+    expect(plugin.status).toBe('running')
+    expect(logText('warn')).toContain('开发者模式')
+  })
+
+  it('开发者模式也不能跳过哈希校验', () => {
+    holder.isPackaged = true
+    holder.settings = { ...holder.settings, pluginMarket: { developerMode: true } }
+    const dir = writePlugin({ code: 'module.exports = {}' })
+    writeMarket(dir, { id: 'demo', sha256: '0'.repeat(64) })
+    const manager = new PluginManager(makeStore().store)
+    manager.loadAll()
+    expect(String(managed(manager).error)).toContain('CHECKSUM_MISMATCH')
+  })
+
+  it('内置插件（seededBuiltinPlugins）豁免市场元数据', () => {
+    holder.isPackaged = true
+    writePlugin({ code: 'module.exports = { onActivate() {} }' })
+    const manager = new PluginManager(makeStore({ seededBuiltinPlugins: ['demo'] }).store)
+    manager.loadAll()
+    expect(managed(manager).status).toBe('running')
   })
 })

@@ -4,6 +4,9 @@ import { pathToFileURL } from 'url'
 import { isSenderAuthorized, wrapSecureHandler, wrapSecureListener } from './ipcSecurityCore'
 import { resolveRendererIndexPath } from './resolvePaths'
 import { isPackagedApp } from './appEnv'
+import { createLogger } from './logger'
+
+const logger = createLogger('ipcSecurity')
 
 /**
  * 未授权时的默认失败返回值：覆盖本仓 32/45 个通道的主流形态。
@@ -58,14 +61,16 @@ let cachedRendererEntryDirUrl: string | undefined | null = null
  *
  * 语义等价性说明：`loadFile(p)` 加载出的 URL 与 `pathToFileURL(p)` 相同（同为
  * file:// + 正斜杠 + 必要字符的百分号编码），因此可以安全地作为比对基准；
- * 万一解析异常则返回 undefined，让判定回退到"任意 file://"（宁可保持可用，
- * 也不能因为拿不到入口路径而把整个应用的 IPC 锁死）。
+ * 万一解析异常则返回 undefined，判定侧随之为 fail-closed（见 ipcSecurityCore 的说明）：
+ * 此时所有 IPC 调用都会被拒，界面会表现为"点什么都没反应"——所以这里必须留下
+ * error 日志，否则用户只能看到一个彻底失灵的界面而没有任何线索。
  */
 function getRendererEntryFileUrl(): string | undefined {
   if (cachedRendererEntryUrl !== null) return cachedRendererEntryUrl
   try {
     cachedRendererEntryUrl = pathToFileURL(resolveRendererIndexPath()).toString()
-  } catch {
+  } catch (error) {
+    logger.error('[ipcSecurity] 无法解析渲染层入口路径，IPC 将按 fail-closed 全部拒绝:', error)
     cachedRendererEntryUrl = undefined
   }
   return cachedRendererEntryUrl
@@ -76,7 +81,8 @@ function getRendererEntryDirUrl(): string | undefined {
   if (cachedRendererEntryDirUrl !== null) return cachedRendererEntryDirUrl
   try {
     cachedRendererEntryDirUrl = pathToFileURL(path.dirname(resolveRendererIndexPath())).toString()
-  } catch {
+  } catch (error) {
+    logger.error('[ipcSecurity] 无法解析渲染层入口目录，同目录兜底判定不可用:', error)
     cachedRendererEntryDirUrl = undefined
   }
   return cachedRendererEntryDirUrl
@@ -126,7 +132,12 @@ export function registerSecureHandler<A extends unknown[] = unknown[], R = unkno
     ? options.failureValue
     : UNAUTHORIZED
 
-  ipcMain.handle(channel, wrapSecureHandler<Electron.IpcMainInvokeEvent, A, R>(handler, validate, failureValue))
+  ipcMain.handle(channel, wrapSecureHandler<Electron.IpcMainInvokeEvent, A, R>(
+    handler,
+    validate,
+    failureValue,
+    (error) => logger.error(`IPC handler 执行失败: ${channel}`, error)
+  ))
 }
 
 /**
@@ -140,5 +151,9 @@ export function registerSecureListener<A extends unknown[]>(
 ): void {
   const validate = createSenderValidator(options.getMainWindow)
 
-  ipcMain.on(channel, wrapSecureListener<Electron.IpcMainEvent, A>(listener, validate))
+  ipcMain.on(channel, wrapSecureListener<Electron.IpcMainEvent, A>(
+    listener,
+    validate,
+    (error) => logger.error(`IPC listener 执行失败: ${channel}`, error)
+  ))
 }

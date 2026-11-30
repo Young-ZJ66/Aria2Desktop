@@ -15,6 +15,9 @@ import { fileURLToPath } from 'node:url'
  *   避免被编译进主进程产物 `dist/electron`。
  * - `scripts/**\/*.test.mjs` 一并纳入：打包产物冒烟的产物定位逻辑是纯函数，
  *   三个平台的目录命名差异最容易悄悄写错，值得单测（.mjs 无需经 TS 编译）。
+ * - **覆盖率只统计可单测的主进程/渲染层纯逻辑**：入口装配（main.ts、preload.ts）与
+ *   Vue 组件（.vue，需 Vue 插件才能插桩）不在 include 内，否则阈值会被统计口径而不是
+ *   测试质量左右。阈值按 2026-11 实测值下设，留出小幅波动余量。
  */
 export default defineConfig({
   resolve: {
@@ -24,6 +27,28 @@ export default defineConfig({
   },
   test: {
     include: ['electron/**/*.test.ts', 'src/**/*.test.ts', 'scripts/**/*.test.mjs'],
-    environment: 'node'
+    environment: 'node',
+    coverage: {
+      provider: 'v8',
+      reporter: ['text-summary', 'json-summary', 'html'],
+      reportsDirectory: 'coverage',
+      include: ['electron/**/*.ts', 'src/**/*.ts'],
+      exclude: [
+        '**/*.test.ts',
+        '**/*.d.ts',
+        'electron/main.ts',
+        'electron/preload.ts',
+        'electron/preload/**'
+      ],
+      // 实测（2026-11，排除脚本类 spawnSync 用例）：语句 99.88 / 分支 98.29 / 函数 100 / 行 99.96，
+      // 阈值按实测值下设，留出跨平台（Windows/Linux 分支覆盖略有差异）与正常重构的轻微波动余量。
+      // 剩余未覆盖项均为防御性/不可达分支。
+      thresholds: {
+        statements: 99.5,
+        branches: 97,
+        functions: 99.5,
+        lines: 99.5
+      }
+    }
   }
 })

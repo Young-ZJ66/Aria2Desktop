@@ -8,12 +8,14 @@ import { taskSourceService, type TaskSource } from '@/services/taskSourceService
 import { sessionManager } from '@/services/sessionManager'
 import { completedTaskDeleteService } from '@/services/completedTaskDeleteService'
 import { removeFromEngine } from '@/services/taskRemovalCore'
+import { parseAria2Options } from '@/services/aria2OptionParser'
 import { getTaskName } from '@/utils/taskUtils'
 import { computeTaskListFingerprint } from '@/utils/fingerprint'
 import { useTrafficMonitor } from '@/composables/useTrafficMonitor'
+import { createAutoRetryQueue } from '@/composables/useAutoRetryQueue'
+import { createTaskEventForwarder } from '@/composables/useTaskEventForwarder'
 import { findDuplicateUris, findMagnetDuplicates, normalizeUrlForCompare, type DuplicateMatch } from '@/utils/duplicateUrl'
 import type { Aria2Task, Aria2Option } from '@/types/aria2'
-import type { Aria2ClientEvent } from '@/services/aria2Client'
 
 /** 单次拉取等待/停止任务的最大数量 */
 const MAX_TELL_COUNT = 5000
@@ -249,7 +251,7 @@ export const useTaskStore = defineStore('task', () => {
         // error/complete 任务统一保留在 stoppedTasks，由对应 computed 过滤
         const mergedStopped = taskPersistenceService.mergeWithAria2Tasks(stopped)
         setStoppedIfChanged(mergedStopped)
-        scheduleAutoRetries(mergedStopped, previousStopped, previousActive, previousWaiting)
+        autoRetryQueue.schedule(mergedStopped, previousStopped, previousActive, previousWaiting)
       } else {
         console.warn('Failed to load stopped tasks:', stoppedResult.reason)
       }
@@ -526,7 +528,7 @@ export const useTaskStore = defineStore('task', () => {
 
     taskPersistenceService.removePersistedTask(gid)
     taskTimeService.removeTaskTime(gid)
-    cancelAutoRetry(gid)
+    autoRetryQueue.cancel(gid)
   }
 
   async function removeTask(gid: string, deleteFiles = false) {
@@ -637,64 +639,15 @@ export const useTaskStore = defineStore('task', () => {
   }
 
   // ── 队列失败自动重试策略（queue.retryEnabled）────────────────────────────
-  // 记录“同一原始来源”发起的重试次数：重试会生成新 gid，因此按新 gid 继承计数。
-  const autoRetryAttempts = new Map<string, number>()
-  const autoRetryScheduled = new Set<string>()
-  const autoRetryTimers = new Map<string, ReturnType<typeof setTimeout>>()
-
-  /** 删除任务/断开连接时取消尚未触发的自动重试，避免对已不存在的任务发起请求 */
-  function cancelAutoRetry(gid: string): void {
-    const timer = autoRetryTimers.get(gid)
-    if (timer !== undefined) clearTimeout(timer)
-    autoRetryTimers.delete(gid)
-    autoRetryScheduled.delete(gid)
-  }
-
-  /**
-   * 扫描本次刷新新出现的失败任务：仅对“刚才还在下载/队列中”的任务自动重试，
-   * 启动时加载到的历史失败任务不重试。延时与次数来自设置 queue.*。
-   */
-  function scheduleAutoRetries(
-    stopped: Aria2Task[],
-    previousStopped: Set<string>,
-    previousActive: Set<string>,
-    previousWaiting: Set<string>
-  ): void {
-    const settingsStore = useSettingsStore()
-    const queue = settingsStore.settings.queue
-    if (!queue?.retryEnabled) return
-    const maxAttempts = Math.max(1, queue.retryMaxAttempts ?? 3)
-    const delayMs = Math.max(0, queue.retryDelaySeconds ?? 30) * 1000
-
-    for (const task of stopped) {
-      if (task.status !== 'error') continue
-      if (previousStopped.has(task.gid)) continue
-      if (!previousActive.has(task.gid) && !previousWaiting.has(task.gid)) continue
-      if (autoRetryScheduled.has(task.gid)) continue
-      const attempts = autoRetryAttempts.get(task.gid) ?? 0
-      if (attempts >= maxAttempts) continue
-      autoRetryScheduled.add(task.gid)
-      const timer = setTimeout(() => {
-        void (async () => {
-          try {
-            // 延时期间用户可能已关闭自动重试；触发前再确认一次
-            if (!useSettingsStore().settings.queue?.retryEnabled) return
-            const newGid = await retryErrorTask(task.gid)
-            autoRetryAttempts.set(newGid, attempts + 1)
-            // 在状态页速度曲线上标记本次自动重试，便于对照失败/重试时刻
-            const { recordRetryMarker } = useTrafficMonitor()
-            recordRetryMarker(`${task.gid.slice(0, 6)} #${attempts + 1}`)
-          } catch (error) {
-            console.warn('Auto retry failed:', task.gid, error)
-          } finally {
-            autoRetryScheduled.delete(task.gid)
-            autoRetryTimers.delete(task.gid)
-          }
-        })()
-      }, delayMs)
-      autoRetryTimers.set(task.gid, timer)
-    }
-  }
+  // 调度细节（次数按新 gid 继承、定时器清理、触发前二次校验开关）都在
+  // useAutoRetryQueue 里：单独成模块后可以用假定时器直接验证，store 只负责注入依赖。
+  // retryErrorTask 是函数声明（会提升），可以在此处后置引用。
+  const autoRetryQueue = createAutoRetryQueue({
+    // 每次读取都重新取 store：到点触发时要能看到用户刚关掉的开关
+    getQueueSettings: () => useSettingsStore().settings.queue,
+    retryTask: (gid) => retryErrorTask(gid),
+    recordRetryMarker: (label) => useTrafficMonitor().recordRetryMarker(label)
+  })
 
   /**
    * 重试失败任务。
@@ -715,11 +668,11 @@ export const useTaskStore = defineStore('task', () => {
     // 读取原任务选项（out、split、header 等）；原始来源记录的选项更贴近添加时语义
     let originalOptions: Aria2Option = { dir: taskInfo.dir }
     try {
-      const fullOptions = await connectionStore.service.getOption(gid)
-      // aria2 不允许 addUri 时指定 gid，透传会导致重试失败，需过滤
-      const { gid: _ignored, ...rest } = fullOptions as Record<string, unknown>
-      void _ignored
-      originalOptions = rest as Aria2Option
+      // 逐字段归一化并剔除 gid（aria2 不允许 addUri 时指定 gid，透传会导致重试失败）。
+      // 原先的双重断言等于跳过校验，脏值会原样进 addUri 参数、最后只报一次 RPC 错误。
+      const parsed = parseAria2Options(await connectionStore.service.getOption(gid), ['gid'])
+      // dir 是重试必需项：解析结果缺失时退回 tellStatus 拿到的目录
+      originalOptions = parsed.dir ? parsed : { ...parsed, dir: taskInfo.dir }
     } catch {
       // 获取选项失败时仅保留目录
     }
@@ -796,10 +749,7 @@ export const useTaskStore = defineStore('task', () => {
     needsReload = false
     isLoading.value = false
     loadLightInFlight = null
-    for (const timer of autoRetryTimers.values()) clearTimeout(timer)
-    autoRetryTimers.clear()
-    autoRetryScheduled.clear()
-    autoRetryAttempts.clear()
+    autoRetryQueue.clear()
     activeTasks.value = []
     waitingTasks.value = []
     stoppedTasks.value = []
@@ -811,96 +761,21 @@ export const useTaskStore = defineStore('task', () => {
     // 重新连接后 loadAllTasks 会把持久化记录重新合并进列表。
   }
 
-  // 监听器：service 变化时先移除旧监听器，避免重连后叠加刷新
-  // immediate: 首次注册时 service 可能已存在（store 晚于连接创建），需立即绑定
-  const downloadEvents: Aria2ClientEvent[] = [
-    'downloadStart',
-    'downloadPause',
-    'downloadStop',
-    'downloadComplete',
-    'downloadError'
-  ]
-
-  // WS 事件触发全量刷新；若正在轮询（isLoading 并发保护），标记补刷而非直接调用
-  function handleDownloadEvent() {
-    if (isLoading.value) {
+  // 下载事件 → 列表刷新 → 回调 → 插件转发：接线、回调注册表都在 useTaskEventForwarder 里。
+  // 抽成独立模块的原因：这三件事混在 setup 里既看不住监听器数量，也难以单独验证
+  // “先等刷新完成、再回调、最后转发插件”这个顺序。
+  const taskEvents = createTaskEventForwarder({
+    loadAllTasks,
+    isLoading: () => isLoading.value,
+    markNeedsReload: () => {
       needsReload = true
-    } else {
-      void loadAllTasks()
-    }
-  }
-
-  // 下载完成回调列表（供外部注册，如系统通知）
-  type DownloadCompleteCallback = (gid: string) => void
-  const downloadCompleteCallbacks: DownloadCompleteCallback[] = []
-
-  function onDownloadComplete(callback: DownloadCompleteCallback): () => void {
-    downloadCompleteCallbacks.push(callback)
-    return () => {
-      const idx = downloadCompleteCallbacks.indexOf(callback)
-      if (idx > -1) downloadCompleteCallbacks.splice(idx, 1)
-    }
-  }
-
-  // 下载失败回调（应用内通知中心）
-  type DownloadErrorCallback = (gid: string) => void
-  const downloadErrorCallbacks: DownloadErrorCallback[] = []
-
-  function onDownloadError(callback: DownloadErrorCallback): () => void {
-    downloadErrorCallbacks.push(callback)
-    return () => {
-      const idx = downloadErrorCallbacks.indexOf(callback)
-      if (idx > -1) downloadErrorCallbacks.splice(idx, 1)
-    }
-  }
-
-  /**
-   * 把 aria2 下载事件转发给主进程的插件系统。
-   *
-   * 为什么必须由渲染层转发：aria2 的通知走 WebSocket，而 WebSocket 只在渲染层；
-   * 插件运行在主进程。此前主进程的 `PluginManager.emit` **没有任何调用方**，
-   * 于是 README 与示例插件文档化的 onDownloadComplete / onDownloadStart 永不触发。
-   */
-  function notifyPlugins(kind: 'downloadComplete' | 'downloadStart' | 'downloadError', gid: string): void {
-    if (!gid) return
-    try {
+    },
+    // 插件事件要带任务名：从当前列表里取，取不到就让转发层用空串
+    resolveTaskName: (gid) => {
       const task = allTasks.value.find(t => t.gid === gid)
-      window.electronAPI?.notifyDownloadEvent?.(kind, gid, task ? getTaskName(task) : '')
-    } catch (error) {
-      // 插件通知失败不应影响任务列表本身
-      console.warn('Failed to notify plugins:', error)
+      return task ? getTaskName(task) : ''
     }
-  }
-
-  async function handleDownloadComplete(event: unknown) {
-    // 先等任务列表刷新完成，确保回调能拿到最新数据（任务名等）
-    await loadAllTasks()
-    // 通知所有注册的回调
-    const payload = event as { gid?: string } | undefined
-    const gid = payload?.gid || ''
-    for (const cb of downloadCompleteCallbacks) {
-      try { cb(gid) } catch { /* 忽略回调异常 */ }
-    }
-    notifyPlugins('downloadComplete', gid)
-  }
-
-  /** 下载开始：触发刷新（与其它事件一致），并把事件转给插件 */
-  function handleDownloadStart(event: unknown) {
-    handleDownloadEvent()
-    const gid = (event as { gid?: string } | undefined)?.gid || ''
-    notifyPlugins('downloadStart', gid)
-  }
-
-  /** 下载失败：先刷新列表，再通知应用内通知中心 */
-  async function handleDownloadError(event: unknown) {
-    await loadAllTasks()
-    const gid = (event as { gid?: string } | undefined)?.gid || ''
-    for (const cb of downloadErrorCallbacks) {
-      try { cb(gid) } catch { /* 忽略回调异常 */ }
-    }
-    // 失败事件同样转给插件与完成动作规则（condition.status = 'error'）
-    notifyPlugins('downloadError', gid)
-  }
+  })
 
   watch(() => connectionStore.service, (service, oldService) => {
     // 连接实例变化即进入新代次：旧请求的响应全部作废，in-flight 缓存也不再复用
@@ -911,27 +786,9 @@ export const useTaskStore = defineStore('task', () => {
     needsReload = false
     isLoading.value = false
     loadLightInFlight = null
-    if (oldService) {
-      downloadEvents.forEach(evt => oldService.off(evt, handleDownloadEvent))
-      oldService.off('downloadComplete', handleDownloadComplete)
-      oldService.off('downloadStart', handleDownloadStart)
-      oldService.off('downloadError', handleDownloadError)
-    }
-    if (service) {
-      downloadEvents.forEach(evt => service.on(evt, handleDownloadEvent))
-      // downloadComplete / downloadStart 额外做专属处理（通知回调、转发插件）
-      service.off('downloadComplete', handleDownloadEvent)
-      service.on('downloadComplete', handleDownloadComplete)
-      service.off('downloadStart', handleDownloadEvent)
-      service.on('downloadStart', handleDownloadStart)
-      service.off('downloadError', handleDownloadEvent)
-      service.on('downloadError', handleDownloadError)
-      // BT 任务在"下载完成（做种可继续）"时发的是 onBtDownloadComplete，
-      // onDownloadComplete 要等做种结束才发——不接线的话 BT 下载完成既无通知
-      // 也不进下载量统计（seed-ratio 达标可能要很久）
-      service.off('btDownloadComplete', handleDownloadComplete)
-      service.on('btDownloadComplete', handleDownloadComplete)
-    }
+    // 必须先解绑旧实例：重连会创建新的 service，不摘旧监听器会让同一事件反复刷新
+    if (oldService) taskEvents.unbind(oldService)
+    if (service) taskEvents.bind(service)
   }, { immediate: true })
 
   return {
@@ -960,7 +817,7 @@ export const useTaskStore = defineStore('task', () => {
     unpauseAllTasks,
     moveInQueue,
     clearTasks,
-    onDownloadComplete,
-    onDownloadError
+    onDownloadComplete: taskEvents.onDownloadComplete,
+    onDownloadError: taskEvents.onDownloadError
   }
 })

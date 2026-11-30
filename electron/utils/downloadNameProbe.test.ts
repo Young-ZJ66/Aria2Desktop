@@ -2,7 +2,14 @@ import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import type { ProbeLookup } from './extensionApiCore'
 import { parseContentDisposition, probeDownloadFileName, resolveConflictingFileName } from './downloadNameProbe'
+
+/**
+ * 单测固定 DNS 解析结果：走真实 DNS 会让用例依赖网络，
+ * 也无法构造"域名解析到内网"这种最需要覆盖的场景。
+ */
+const publicLookup: ProbeLookup = async () => ['93.184.216.34']
 
 /**
  * 网盘直链/跳转链接的 URL 里没有文件名，自动分类依赖从 Content-Disposition 探测真实文件名，
@@ -130,7 +137,7 @@ describe('probeDownloadFileName 网络行为', () => {
     )
     vi.stubGlobal('fetch', fetchMock)
 
-    const name = await probeDownloadFileName('https://pan.example.com/file/abc123')
+    const name = await probeDownloadFileName('https://pan.example.com/file/abc123', undefined, publicLookup)
 
     expect(name).toBe('真实文件.rar')
     const init = fetchMock.mock.calls[0]?.[1] as { method: string; headers: Record<string, string>; redirect: string }
@@ -147,7 +154,7 @@ describe('probeDownloadFileName 网络行为', () => {
       .mockResolvedValueOnce(fakeResponse(200, { 'content-disposition': 'attachment; filename="pkg.zip"' }))
     vi.stubGlobal('fetch', fetchMock)
 
-    const name = await probeDownloadFileName('https://pan.example.com/file/abc123')
+    const name = await probeDownloadFileName('https://pan.example.com/file/abc123', undefined, publicLookup)
 
     expect(name).toBe('pkg.zip')
     expect(fetchMock.mock.calls[1]?.[0]).toBe('https://pan.example.com/real/abc123.zip')
@@ -159,7 +166,7 @@ describe('probeDownloadFileName 网络行为', () => {
       .mockResolvedValueOnce(fakeResponse(302, { location: 'http://127.0.0.1:8080/admin' }))
     vi.stubGlobal('fetch', fetchMock)
 
-    const name = await probeDownloadFileName('https://pan.example.com/file/abc123')
+    const name = await probeDownloadFileName('https://pan.example.com/file/abc123', undefined, publicLookup)
 
     expect(name).toBe('')
     expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -171,7 +178,7 @@ describe('probeDownloadFileName 网络行为', () => {
       .mockResolvedValueOnce(fakeResponse(302, { location: 'http://169.254.169.254/latest/meta-data/' }))
     vi.stubGlobal('fetch', fetchMock)
 
-    expect(await probeDownloadFileName('https://pan.example.com/file/abc123')).toBe('')
+    expect(await probeDownloadFileName('https://pan.example.com/file/abc123', undefined, publicLookup)).toBe('')
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
@@ -179,7 +186,7 @@ describe('probeDownloadFileName 网络行为', () => {
     const fetchMock = vi.fn(async () => fakeResponse(302, { location: '/loop' }))
     vi.stubGlobal('fetch', fetchMock)
 
-    expect(await probeDownloadFileName('https://pan.example.com/file/abc123')).toBe('')
+    expect(await probeDownloadFileName('https://pan.example.com/file/abc123', undefined, publicLookup)).toBe('')
     // MAX_PROBE_REDIRECTS = 5：首跳 + 5 次跟随，第 6 次重定向后返回空串
     expect(fetchMock).toHaveBeenCalledTimes(6)
   })
@@ -187,19 +194,19 @@ describe('probeDownloadFileName 网络行为', () => {
   it('3xx 但缺少 Location 时返回空串', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => fakeResponse(302)))
 
-    expect(await probeDownloadFileName('https://pan.example.com/file/abc123')).toBe('')
+    expect(await probeDownloadFileName('https://pan.example.com/file/abc123', undefined, publicLookup)).toBe('')
   })
 
   it('非 2xx 响应返回空串（不把错误页当文件名来源）', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => fakeResponse(404)))
 
-    expect(await probeDownloadFileName('https://pan.example.com/file/abc123')).toBe('')
+    expect(await probeDownloadFileName('https://pan.example.com/file/abc123', undefined, publicLookup)).toBe('')
   })
 
   it('没有 Content-Disposition 时返回空串', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => fakeResponse(200)))
 
-    expect(await probeDownloadFileName('https://pan.example.com/file/abc123')).toBe('')
+    expect(await probeDownloadFileName('https://pan.example.com/file/abc123', undefined, publicLookup)).toBe('')
   })
 
   it('fetch 抛错时返回空串，不阻塞任务创建', async () => {
@@ -207,7 +214,7 @@ describe('probeDownloadFileName 网络行为', () => {
       throw new Error('ECONNRESET')
     }))
 
-    expect(await probeDownloadFileName('https://pan.example.com/file/abc123')).toBe('')
+    expect(await probeDownloadFileName('https://pan.example.com/file/abc123', undefined, publicLookup)).toBe('')
   })
 
   it('超时后中止请求并返回空串', async () => {
@@ -220,11 +227,83 @@ describe('probeDownloadFileName 网络行为', () => {
     )
     vi.stubGlobal('fetch', fetchMock)
 
-    const pending = probeDownloadFileName('https://pan.example.com/file/abc123', 50)
+    const pending = probeDownloadFileName('https://pan.example.com/file/abc123', 50, publicLookup)
     await vi.advanceTimersByTimeAsync(60)
 
     await expect(pending).resolves.toBe('')
     vi.useRealTimers()
+  })
+})
+
+describe('probeDownloadFileName 的 DNS 全地址校验（SSRF 纵深）', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('域名解析到回环地址时放弃探测（不再只看地址字符串）', async () => {
+    const fetchMock = vi.fn(async () =>
+      fakeResponse(200, { 'content-disposition': 'attachment; filename="leak.zip"' }))
+    vi.stubGlobal('fetch', fetchMock)
+    const lookup: ProbeLookup = async () => ['127.0.0.1']
+
+    expect(await probeDownloadFileName('http://evil.example/file/abc123', undefined, lookup)).toBe('')
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('解析出多个地址时，只要有一个是内网/云元数据就放弃', async () => {
+    const fetchMock = vi.fn(async () => fakeResponse(200))
+    vi.stubGlobal('fetch', fetchMock)
+    const lookup: ProbeLookup = async () => ['93.184.216.34', '::ffff:169.254.169.254']
+
+    expect(await probeDownloadFileName('https://pan.example.com/file/abc123', undefined, lookup)).toBe('')
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('DNS 解析失败时按不安全处理（fail-closed）', async () => {
+    const fetchMock = vi.fn(async () => fakeResponse(200))
+    vi.stubGlobal('fetch', fetchMock)
+    const lookup: ProbeLookup = async () => {
+      throw Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' })
+    }
+
+    expect(await probeDownloadFileName('https://pan.example.com/file/abc123', undefined, lookup)).toBe('')
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('每一跳都重新解析：302 跳到解析为回环的域名时放弃', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(fakeResponse(302, { location: 'https://cdn.example.com/real/abc123.zip' }))
+    vi.stubGlobal('fetch', fetchMock)
+    const resolved: string[] = []
+    const lookup: ProbeLookup = async (hostname) => {
+      resolved.push(hostname)
+      return hostname === 'cdn.example.com' ? ['127.0.0.1'] : ['93.184.216.34']
+    }
+
+    expect(await probeDownloadFileName('https://pan.example.com/file/abc123', undefined, lookup)).toBe('')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(resolved).toEqual(['pan.example.com', 'cdn.example.com'])
+  })
+
+  it('回环 IP 字面量直接拒绝，不发起请求也不做 DNS 解析', async () => {
+    const fetchMock = vi.fn(async () => fakeResponse(200))
+    vi.stubGlobal('fetch', fetchMock)
+    const lookup = vi.fn(async () => ['93.184.216.34'])
+
+    expect(await probeDownloadFileName('http://127.0.0.1:8080/admin', undefined, lookup)).toBe('')
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(lookup).not.toHaveBeenCalled()
+  })
+
+  it('IP 字面量不触发 DNS 解析', async () => {
+    const fetchMock = vi.fn(async () =>
+      fakeResponse(206, { 'content-disposition': 'attachment; filename="a.bin"' }))
+    vi.stubGlobal('fetch', fetchMock)
+    const lookup = vi.fn(async () => ['127.0.0.1'])
+
+    expect(await probeDownloadFileName('https://93.184.216.34/file/abc123', undefined, lookup)).toBe('a.bin')
+    expect(lookup).not.toHaveBeenCalled()
   })
 })
 
@@ -237,7 +316,7 @@ describe('probeDownloadFileName 的地址解析兜底', () => {
     const fetchMock = vi.fn(async () => fakeResponse(302, { location: 'http://[' }))
     vi.stubGlobal('fetch', fetchMock)
 
-    expect(await probeDownloadFileName('https://pan.example.com/file/abc123')).toBe('')
+    expect(await probeDownloadFileName('https://pan.example.com/file/abc123', undefined, publicLookup)).toBe('')
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 })

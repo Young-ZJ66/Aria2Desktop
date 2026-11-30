@@ -13,7 +13,9 @@ import * as path from 'path'
 // 探测目标策略（回环/链路本地/云元数据不探）与扩展本地接口共用同一份纯函数。
 // 注意：这里**不是**为了扩展接口，而是因为"由本机向调用方给的地址发请求"这一行为
 // 在两个入口（IPC 与 /api/resolve）都存在，策略必须只有一份，否则必然漂移。
-import { isProbeAllowed } from './extensionApiCore'
+// 真正的门禁是 resolveProbeAllowed：字面量直接判，域名要 DNS 解析出全部地址逐个判，
+// 只挡字面量挡不住"域名解析到 127.0.0.1"这种绕过（SSRF 的常用手法）。
+import { resolveProbeAllowed, type ProbeLookup } from './extensionApiCore'
 
 const PROBE_DEFAULT_TIMEOUT_MS = 6000
 /** 手动跟随重定向的次数上限（探测只需要最终的 Content-Disposition，跳太多说明目标不正常） */
@@ -62,9 +64,18 @@ export function parseContentDisposition(header: string): string {
 /**
  * 探测下载 URL 的真实文件名。
  * 用 GET + Range: bytes=0-0（部分服务器不支持 HEAD）：响应头一到手立刻取消正文流。
- * 任何失败（超时/非 2xx/无文件名头）都返回空串，调用方按"未探测到"降级处理，绝不阻塞任务创建。
+ * 任何失败（超时/非 2xx/无文件名头/目标地址不安全）都返回空串，调用方按"未探测到"
+ * 降级处理，绝不阻塞任务创建。
+ *
+ * 地址校验必须在这里做（而不是交给调用方）：本函数是唯一真正发出请求的地方，
+ * 每一跳都重新做 DNS 全地址校验，302 也挡不住"公网域名解析到内网"。
+ * lookup 仅供单测注入固定解析结果，生产环境走默认的 dns.promises.lookup。
  */
-export async function probeDownloadFileName(url: string, timeoutMs = PROBE_DEFAULT_TIMEOUT_MS): Promise<string> {
+export async function probeDownloadFileName(
+  url: string,
+  timeoutMs = PROBE_DEFAULT_TIMEOUT_MS,
+  lookup?: ProbeLookup
+): Promise<string> {
   const trimmed = url.trim()
   if (!/^https?:\/\//i.test(trimmed)) return ''
 
@@ -73,10 +84,12 @@ export async function probeDownloadFileName(url: string, timeoutMs = PROBE_DEFAU
   try {
     // 自己跟跳并**逐跳校验**：原先用 redirect: 'follow' 只挡了首跳，
     // 一个公网地址完全可以 302 到 127.0.0.1 / 169.254.169.254，从而绕过策略。
-    // 校验放在本函数内部（而不是各调用方）是为了让 IPC 与扩展接口拿到同一等级的保护。
+    // 校验放在本函数内部（而不是各调用方）是为了让 IPC 与扩展接口拿到同一等级的保护；
+    // 用 resolveProbeAllowed 而不是同步版 isProbeAllowed：域名必须先解析出全部地址再判，
+    // 否则 http://evil.example（A 记录指向 127.0.0.1）就能绕过（SSRF / DNS rebinding）。
     let target = trimmed
     for (let hop = 0; hop <= MAX_PROBE_REDIRECTS; hop++) {
-      if (!isProbeAllowed(target)) return ''
+      if (!(await resolveProbeAllowed(target, lookup))) return ''
 
       const response = await fetch(target, {
         method: 'GET',

@@ -108,7 +108,8 @@ function fullSettings(): AppSettings {
       ],
       allowedIps: ['192.168.1.0/24'],
       tlsCertPath: '/etc/ssl/fullchain.pem',
-      tlsKeyPath: '/etc/ssl/privkey.pem'
+      tlsKeyPath: '/etc/ssl/privkey.pem',
+      trustProxy: true
     },
     pluginMarket: {
       enabled: false,
@@ -141,7 +142,7 @@ describe('sanitizeSettingsInput 顶层键完整性', () => {
     expect(sanitized.completionRules).toEqual(fullSettings().completionRules)
   })
 
-  it('webConsole 保留主令牌、细粒度令牌与 TLS 路径', () => {
+  it('webConsole 保留主令牌、细粒度令牌、TLS 路径与 trustProxy', () => {
     const sanitized = sanitizeSettingsInput(fullSettings())
     expect(sanitized.webConsole).toEqual(fullSettings().webConsole)
   })
@@ -451,6 +452,7 @@ describe('嵌套结构的类型校验', () => {
   it('webConsole 的令牌与结构校验', () => {
     expect(() => sanitizeSettingsInput({ webConsole: { tokens: ['nope'] } })).toThrow()
     expect(() => sanitizeSettingsInput({ webConsole: { allowedIps: [42] } })).toThrow()
+    expect(() => sanitizeSettingsInput({ webConsole: { trustProxy: 'yes' } })).toThrow()
     expect(() => sanitizeSettingsInput({ webConsole: 'nope' })).toThrow()
     expect(() => sanitizeSettingsInput({ pluginMarket: 'nope' })).toThrow()
   })

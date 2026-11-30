@@ -14,6 +14,36 @@ export const ALL_WEB_CONSOLE_SCOPES: WebConsoleScope[] = ['tasks:read', 'tasks:w
 /** 令牌最小长度：短令牌可暴力枚举，且与主令牌规则保持一致 */
 export const MIN_TOKEN_LENGTH = 16
 
+/** 常见的弱令牌：即使凑够 16 位也等价于公开密码，启动时必须拒绝 */
+const COMMON_WEAK_TOKENS = new Set([
+  '1234567890123456',
+  '12345678901234567890',
+  'passwordpassword',
+  'password12345678',
+  'changemechangeme',
+  'changeme12345678',
+  'adminadminadminadmin',
+  'administrator123456',
+  'token-token-token',
+  'secret-secret-secret',
+  'qwertyqwertyqwerty',
+  'aaaaaaaaaaaaaaaa'
+])
+
+/**
+ * 是否弱令牌：长度不足、全同字符、常见弱值或简单的重复片段。
+ * 仅校验长度会让 `aaaaaaaaaaaaaaaa` / `1234567890123456` 这类口令通过，熵几乎为零。
+ */
+export function isWeakConsoleToken(token: string): boolean {
+  const value = String(token || '')
+  if (value.length < MIN_TOKEN_LENGTH) return true
+  if (/^(.)\1+$/.test(value)) return true
+  if (COMMON_WEAK_TOKENS.has(value.toLowerCase())) return true
+  // 短片段整段重复（如 abcabcabcabcabcabc）：形式上是 18 位，实际只有 3 位熵
+  if (/^(.{1,8})\1+$/.test(value)) return true
+  return false
+}
+
 /** 恒定时间比较（长度不同直接 false，避免 timingSafeEqual 抛错） */
 export function safeEqual(a: string, b: string): boolean {
   const left = Buffer.from(a)
@@ -45,7 +75,7 @@ export function resolveAuthFromSettings(settings: AppSettings, presented: string
   const tokens: WebConsoleToken[] = Array.isArray(config.tokens) ? config.tokens : []
   for (const entry of tokens) {
     const value = String(entry?.token || '')
-    if (value.length < MIN_TOKEN_LENGTH) continue
+    if (isWeakConsoleToken(value)) continue
     if (safeEqual(presented, value)) {
       return { scopes: Array.isArray(entry.scopes) ? entry.scopes : [], tokenId: entry.id || null }
     }
@@ -119,17 +149,30 @@ export function verifySessionToken(secret: Buffer, token: string, presented: str
   return safeEqual(presented, signSessionToken(secret, token))
 }
 
-/** 从 Cookie 头里取出会话值（同名 Cookie 取第一个，其余忽略） */
-export function readSessionCookie(cookieHeader: string | undefined): string {
+/**
+ * 从 Cookie 头里取出会话值（同名 Cookie 取第一个，其余忽略）。
+ * decodeURIComponent 遇到 `%` 等畸形转义会抛 URIError；这里局部捕获并标记 malformed，
+ * 由路由返回 400，而不是让异常冒泡成 500 或把整个请求当成未登录。
+ */
+export function parseSessionCookie(cookieHeader: string | undefined): { value: string; malformed: boolean } {
   const header = String(cookieHeader || '')
-  if (!header) return ''
+  if (!header) return { value: '', malformed: false }
   for (const part of header.split(';')) {
     const index = part.indexOf('=')
     if (index < 0) continue
     if (part.slice(0, index).trim() !== WEB_CONSOLE_SESSION_COOKIE) continue
-    return decodeURIComponent(part.slice(index + 1).trim())
+    try {
+      return { value: decodeURIComponent(part.slice(index + 1).trim()), malformed: false }
+    } catch {
+      return { value: '', malformed: true }
+    }
   }
-  return ''
+  return { value: '', malformed: false }
+}
+
+/** 从 Cookie 头里取出会话值；畸形 Cookie 按空值处理（需要 400 的调用方用 parseSessionCookie） */
+export function readSessionCookie(cookieHeader: string | undefined): string {
+  return parseSessionCookie(cookieHeader).value
 }
 
 /**

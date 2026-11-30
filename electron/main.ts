@@ -183,6 +183,9 @@ setRuntimeLocaleProvider(() => getSettings().language)
 
 const windowController = new WindowController(store)
 const trayController = new TrayController(windowController)
+// 关窗拦截要知道「托盘此刻是否真的存在」：设置里开着最小化到托盘、但托盘创建失败时，
+// 若仍把窗口藏起来，用户既看不到托盘图标也没有任务栏入口，进程活着却无法唤回界面
+windowController.setTrayActiveProvider(() => trayController.getTray() !== null)
 const aria2Controller = new Aria2Controller(windowController)
 const ipcController = new IpcController(windowController, trayController, aria2Controller, store)
 const trackerSubscriptionService = new TrackerSubscriptionService(store, aria2Controller, windowController)
@@ -190,7 +193,11 @@ const rssSubscriptionService = new RssSubscriptionService(store, windowControlle
 const watchFolderService = new WatchFolderService(store, windowController)
 // Webhook 投递队列：完成规则把 webhook 动作交给它，失败按指数退避重试。
 // initWebhookDispatchService 同时把实例登记为模块级单例，供 completionRuleService 取用。
-const webhookDispatchService = initWebhookDispatchService(store)
+const webhookDispatchService = initWebhookDispatchService(
+  store,
+  globalThis.fetch,
+  () => windowController.getMainWindow()
+)
 const speedScheduler = new SpeedScheduler()
 const downloadScheduler = new DownloadScheduler()
 // 引擎每次（重新）启动后，aria2 的全局选项都回到配置文件里的值：
@@ -234,8 +241,9 @@ aria2Controller.setEngineGaveUpListener((attempts) => {
 const extensionApiServer = new ExtensionApiServer({
   getAppVersion: () => app.getVersion(),
   getEngineProcessInfo: () => aria2Controller.getProcessInfo(),
-  // 配对确认：原生对话框（回车/Esc 一律视为拒绝——放行必须是有意识的点击）。
-  // 文案为固定提示语，不携带请求侧任何数据（扩展 ID 只进日志）。
+  // 配对确认：无 GUI / 内置对话框不可用时的兜底（回车/Esc 一律视为拒绝——放行必须是有意识的点击）。
+  // 正常路径由服务内的 showPairingDialog(info, scopes) 展示净化后的扩展名称/ID/来源与实际 scope；
+  // 这里保持固定提示语，不携带请求侧数据。
   confirmPairing: async () => {
     const choice = await dialog.showMessageBox({
       type: 'question',
@@ -245,8 +253,8 @@ const extensionApiServer = new ExtensionApiServer({
       cancelId: 1,
       message: '浏览器扩展请求与 Aria2 Desktop 配对\nA browser extension requests pairing',
       detail:
-        '允许后，该扩展将获得本机 RPC 访问密钥，可直接发送下载。\n' +
-        'Allowing grants the extension the local RPC access secret.\n\n' +
+        '允许后，该扩展将获得受限访问令牌（默认不含删除权限），可直接发送下载。\n' +
+        'Allowing grants the extension a restricted access token (no delete permission by default).\n\n' +
         '仅在你刚刚安装扩展时允许；不明来历请拒绝。\n' +
         'Only allow this while installing your own extension — deny unknown requests.'
     })

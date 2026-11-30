@@ -149,7 +149,8 @@ export const useStreamTaskStore = defineStore('streamTask', () => {
   function restorePersistedTasks(): void {
     const restored = streamTaskPersistence.load()
     if (restored.length === 0) return
-    const known = new Set(tasks.value.map(task => task.gid))
+    const known = new Set<string>()
+    for (const task of tasks.value) known.add(task.gid)
     const merged = [...tasks.value]
     for (const task of restored) {
       if (known.has(task.gid)) continue

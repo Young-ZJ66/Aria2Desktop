@@ -54,9 +54,29 @@ describe('ExtensionTokenStore 读取', () => {
     expect(warn).toHaveBeenCalledTimes(1)
   })
 
-  it('丢弃形态不合法的记录，只保留 token 是字符串且 scopes 是数组的', () => {
+  it('丢弃形态不合法的记录，只保留通过严格校验的记录', () => {
     const good = record()
     fs.writeFileSync(filePath, JSON.stringify([good, { token: 1 }, { token: 'x' }, null, { scopes: [] }]), 'utf8')
+    expect(store().list()).toEqual([good])
+  })
+
+  it('字段类型 / 长度 / scope 枚举不合法时整条丢弃（fail-closed，代价只是重新配对）', () => {
+    const good = record({ lastSeenAt: 1_700_000_100_000 })
+    const bad = [
+      record({ token: 'token-1' }), // 不是 ext_ 形态
+      record({ token: 'ext_' + 'a'.repeat(42) }), // 长度差一位
+      record({ scopes: [] }), // 空 scope
+      record({ scopes: ['tasks:read', 'downloads:all'] as never }), // 未知 scope
+      record({ scopes: ['tasks:read', 'tasks:read', 'tasks:read', 'tasks:read', 'tasks:read', 'tasks:read'] as never }), // 超出枚举数量
+      record({ extensionId: 42 as never }), // 类型不对
+      record({ extensionId: '' }), // 空 ID
+      record({ extensionName: 'x'.repeat(129) }), // 超长名称
+      record({ origin: '' }), // 空来源
+      record({ createdAt: 0 }), // 非法时间
+      record({ createdAt: '1700000000000' as never }),
+      record({ lastSeenAt: 'yesterday' as never })
+    ]
+    fs.writeFileSync(filePath, JSON.stringify([good, ...bad]), 'utf8')
     expect(store().list()).toEqual([good])
   })
 

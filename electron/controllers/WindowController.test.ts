@@ -502,15 +502,32 @@ describe('焦点剪贴板检测', () => {
 })
 
 describe('外部打开与导航限制', () => {
-  it('http/https/mailto 交给系统打开，且始终拒绝在窗口内打开', async () => {
+  it('白名单站点与 mailto 交给系统打开，且始终拒绝在窗口内打开', async () => {
     const controller = createController()
     const win = controller.createWindow() as unknown as InstanceType<typeof h.FakeBrowserWindow>
     const handler = win.webContents.openHandler
     expect(handler).not.toBeNull()
-    for (const url of ['https://a.example.com', 'http://b.example.com', 'mailto:x@example.com']) {
+    for (const url of [
+      'https://github.com/Young-ZJ66/Aria2Desktop/releases',
+      'https://microsoftedge.microsoft.com/addons/detail/abc',
+      'mailto:x@example.com'
+    ]) {
       expect(handler?.({ url })).toEqual({ action: 'deny' })
     }
     expect(h.state.openExternal).toHaveLength(3)
+    await flushMicrotasks()
+  })
+
+  it('任意外部站点不再直接交给系统打开', async () => {
+    const controller = createController()
+    const win = controller.createWindow() as unknown as InstanceType<typeof h.FakeBrowserWindow>
+    const handler = win.webContents.openHandler
+    // window.open 与 open-external-url 共用同一份白名单：否则宽的一侧就是绕过点
+    expect(handler?.({ url: 'https://a.example.com' })).toEqual({ action: 'deny' })
+    expect(handler?.({ url: 'http://github.com/Young-ZJ66/Aria2Desktop' })).toEqual({ action: 'deny' })
+    expect(handler?.({ url: 'https://github.com.evil.example/' })).toEqual({ action: 'deny' })
+    expect(h.state.openExternal).toEqual([])
+    expect(h.state.logs.warn).toHaveBeenCalled()
     await flushMicrotasks()
   })
 
@@ -688,6 +705,7 @@ describe('窗口显示', () => {
   it('内容就绪时直接显示，最小化状态先还原', async () => {
     const controller = createController()
     const win = controller.createWindow() as unknown as InstanceType<typeof h.FakeBrowserWindow>
+    win.emit('ready-to-show')
     fireListener('app-ready')
     win.minimized = true
     controller.show()
@@ -702,6 +720,7 @@ describe('窗口显示', () => {
     const win = controller.createWindow() as unknown as InstanceType<typeof h.FakeBrowserWindow>
     controller.show()
     expect(win.showCalls).toBe(0)
+    win.emit('ready-to-show')
     fireListener('app-ready')
     await vi.advanceTimersByTimeAsync(100)
     expect(win.showCalls).toBe(1)
@@ -713,6 +732,7 @@ describe('窗口显示', () => {
     controller.show()
     controller.show()
     controller.show()
+    win.emit('ready-to-show')
     fireListener('app-ready')
     await vi.advanceTimersByTimeAsync(100)
     expect(win.showCalls).toBe(1)
@@ -772,12 +792,15 @@ describe('任务栏进度与主题', () => {
     expect(h.state.themeSource).toBe('light')
   })
 
-  it('ready-to-show 时按设置初始化主题并标记就绪', async () => {
+  it('ready-to-show 只标记首帧就绪，IPC 就绪要等 app-ready', async () => {
     h.state.settings = { theme: 'dark', minimizeToTray: true }
     const controller = createController()
     const win = controller.createWindow() as unknown as InstanceType<typeof h.FakeBrowserWindow>
     win.emit('ready-to-show')
     expect(h.state.themeSource).toBe('dark')
+    // 首帧画出来不代表渲染层 IPC 监听已注册：此刻给它发消息会静默丢失
+    expect(controller.isRendererContentReady()).toBe(false)
+    fireListener('app-ready')
     expect(controller.isRendererContentReady()).toBe(true)
     expect(win.showCalls).toBe(0)
     await flushMicrotasks()
@@ -797,7 +820,9 @@ describe('CSP 与权限', () => {
     const csp = response.responseHeaders['Content-Security-Policy'][0]
     expect(csp).toContain("default-src 'self'")
     expect(csp).toContain("script-src 'self'")
-    expect(csp).toContain('ws://localhost:*')
+    // 渲染层要直连用户配置的 aria2 RPC（可能是远端 http/https，通知走 ws），
+    // 所以 connect-src 必须留出四类协议；与 index.html 的 meta 用的是同一份策略
+    expect(csp).toContain('connect-src http: https: ws: wss:')
   })
 
   it('所有权限请求一律拒绝', async () => {

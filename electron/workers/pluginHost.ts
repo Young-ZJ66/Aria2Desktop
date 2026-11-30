@@ -5,6 +5,21 @@
  * 即使插件死循环、崩溃或利用 vm 逃逸，也只会杀死本进程，不会冻结主进程。
  *
  * 注意：本文件由 electron-builder 作为普通 Node 模块加载，不能依赖 Electron 渲染层 API。
+ *
+ * 【沙箱加固与信任模型 —— 重要】
+ * 这里做的是"纵深防御"，不是安全边界。插件代码仍然被当作与本机用户等权的
+ * 代码对待（见 pluginManager.ts 文件头的信任模型说明）：
+ *   1. 不再向沙箱注入任何宿主内建对象（Object/Function/Promise/Date…）。
+ *      注入宿主内建等于把宿主 Function 构造器交给插件：Object.constructor
+ *      就能拿到宿主 realm，一行代码跳出 vm。沙箱现在使用 vm 上下文自带的内建对象。
+ *   2. 必须跨界的桥接函数/对象一律断掉原型链并冻结（见 isolateFunction /
+ *      isolateObject），插件拿不到 fn.constructor / __proto__。
+ *   3. codeGeneration 关闭字符串与 wasm 编译：沙箱内 eval / new Function 直接抛错。
+ *   4. API 返回的宿主 Promise 包装成去原型的 thenable，避免 promise.then.constructor 泄漏。
+ *
+ * 残余风险（已知且接受）：桥接返回的业务对象（如 tellActive 的任务条目）仍由
+ * 宿主 realm 反序列化而来，原型链上仍可能摸到宿主构造器。真正阻止恶意插件的是
+ * 独立 utilityProcess（只能杀自己）与权限裁剪，vm 只负责抬高误用/低级逃逸的成本。
  */
 import * as vm from 'node:vm'
 import type { PluginManifest } from '../types/plugin'
@@ -69,6 +84,46 @@ function serializeError(error: unknown): string {
   return String(error)
 }
 
+/**
+ * 沙箱加固辅助（见文件头"沙箱加固与信任模型"）。
+ *
+ * 宿主的函数/对象一旦原样进入沙箱，插件可以用 fn.constructor('return process')()
+ * 拿到宿主 Function 从而跳出 vm；把原型链断成 null 并冻结后，constructor /
+ * __proto__ / call / apply 都不再可达。这不是完整的安全边界，只是去掉最廉价的一条链。
+ */
+type SandboxFunction = (...args: never[]) => unknown
+
+function isolateFunction<T extends SandboxFunction>(fn: T): T {
+  Object.setPrototypeOf(fn, null)
+  return Object.freeze(fn) as T
+}
+
+/** 以空原型创建只读桥接对象：不继承宿主 Object.prototype（因此没有 constructor 属性） */
+function isolateObject<T extends Record<string, unknown>>(source: T): T {
+  const target = Object.create(null) as Record<string, unknown>
+  for (const key of Object.keys(source)) target[key] = source[key]
+  return Object.freeze(target) as T
+}
+
+/** 插件可见的 thenable：只暴露 then/catch/finally，三者同样去原型 */
+interface PluginThenable {
+  then(onFulfilled?: (value: unknown) => unknown, onRejected?: (reason: unknown) => unknown): PluginThenable
+  catch(onRejected?: (reason: unknown) => unknown): PluginThenable
+  finally(onFinally?: () => void): PluginThenable
+}
+
+function wrapThenable(promise: Promise<unknown>): PluginThenable {
+  const thenable = {
+    then: isolateFunction((onFulfilled?: (value: unknown) => unknown, onRejected?: (reason: unknown) => unknown) =>
+      wrapThenable(promise.then(onFulfilled, onRejected))),
+    catch: isolateFunction((onRejected?: (reason: unknown) => unknown) =>
+      wrapThenable(promise.then(undefined, onRejected))),
+    finally: isolateFunction((onFinally?: () => void) =>
+      wrapThenable(promise.finally(onFinally)))
+  }
+  return isolateObject(thenable) as unknown as PluginThenable
+}
+
 function createContext(): Record<string, unknown> {
   const log = (level: 'log' | 'warn' | 'error') => (...args: unknown[]) => {
     // 只传可结构化克隆的字符串，避免插件传入函数/循环对象导致 postMessage 抛错
@@ -114,45 +169,63 @@ function createContext(): Record<string, unknown> {
     if (timer) pluginTimers.delete(timer as unknown as ReturnType<typeof setTimeout>)
     clearInterval(timer as never)
   }
+  const consoleBridge = isolateObject({
+    log: isolateFunction(log('log')),
+    warn: isolateFunction(log('warn')),
+    error: isolateFunction(log('error'))
+  })
+  const timerBridge = isolateObject({
+    setTimeout: isolateFunction(trackedSetTimeout),
+    clearTimeout: isolateFunction(trackedClearTimeout),
+    setInterval: isolateFunction(trackedSetInterval),
+    clearInterval: isolateFunction(trackedClearInterval)
+  })
+  const aria2Bridge = isolateObject({
+    getGlobalStat: isolateFunction(() => wrapThenable(aria2.getGlobalStat())),
+    getActiveTasks: isolateFunction(() => wrapThenable(aria2.getActiveTasks())),
+    getWaitingTasks: isolateFunction(() => wrapThenable(aria2.getWaitingTasks())),
+    getStoppedTasks: isolateFunction(() => wrapThenable(aria2.getStoppedTasks())),
+    addUri: isolateFunction((uris: string[], options?: Record<string, string>) =>
+      wrapThenable(aria2.addUri(uris, options))),
+    pause: isolateFunction((gid: string) => wrapThenable(aria2.pause(gid))),
+    unpause: isolateFunction((gid: string) => wrapThenable(aria2.unpause(gid))),
+    remove: isolateFunction((gid: string) => wrapThenable(aria2.remove(gid)))
+  })
+  const settingsBridge = isolateObject({
+    get: isolateFunction((key: string) => wrapThenable(callApi('settings.get', key)))
+  })
+  const notifyBridge = isolateObject({
+    send: isolateFunction((title: string, body: string) =>
+      send({ type: 'notify', title: String(title ?? ''), body: String(body ?? '') }))
+  })
+  // module/exports 也必须是空原型对象：普通对象字面量的 constructor 直通宿主 Object
+  const moduleShim = Object.create(null) as Record<string, unknown>
+  moduleShim.exports = Object.create(null) as Record<string, unknown>
   return {
-    module: { exports: {} as Record<string, unknown> },
-    exports: {} as Record<string, unknown>,
-    console: { log: log('log'), warn: log('warn'), error: log('error') },
-    setTimeout: trackedSetTimeout,
-    clearTimeout: trackedClearTimeout,
-    setInterval: trackedSetInterval,
-    clearInterval: trackedClearInterval,
-    Date,
-    Math,
-    JSON,
-    Promise,
-    Array,
-    Object,
-    String,
-    Number,
-    Boolean,
-    RegExp,
-    Error,
-    TypeError,
-    RangeError,
-    URIError,
-    SyntaxError,
-    parseInt,
-    parseFloat,
-    isNaN,
-    isFinite,
-    encodeURIComponent,
-    decodeURIComponent,
-    aria2,
-    settings: { get: (key: string) => callApi('settings.get', key) },
-    notify: { send: (title: string, body: string) => send({ type: 'notify', title: String(title ?? ''), body: String(body ?? '') }) }
+    module: moduleShim,
+    exports: Object.create(null) as Record<string, unknown>,
+    console: consoleBridge,
+    setTimeout: timerBridge.setTimeout,
+    clearTimeout: timerBridge.clearTimeout,
+    setInterval: timerBridge.setInterval,
+    clearInterval: timerBridge.clearInterval,
+    // 刻意不再注入宿主内建：vm 上下文自带 Date/Math/JSON/Object/Promise 等，
+    // 语义一致且不会把宿主 realm 的构造器带进沙箱。
+    aria2: aria2Bridge,
+    settings: settingsBridge,
+    notify: notifyBridge
   }
 }
 
 function loadPlugin(message: LoadMessage): void {
   try {
     const sandbox = createContext()
-    const context = vm.createContext(sandbox)
+    // codeGeneration 关闭沙箱内的 eval / new Function 与 WebAssembly 编译：
+    // 动态生成代码是逃逸链最常见的第一步，插件不需要它，关掉成本极低。
+    const context = vm.createContext(sandbox, {
+      name: `plugin:${message.manifest.id}`,
+      codeGeneration: { strings: false, wasm: false }
+    })
     const script = new vm.Script(message.code, { filename: `plugin:${message.manifest.id}` })
     script.runInContext(context, { timeout: 3000, breakOnSigint: true })
     const exported = (sandbox.module as { exports: unknown }).exports || sandbox.exports

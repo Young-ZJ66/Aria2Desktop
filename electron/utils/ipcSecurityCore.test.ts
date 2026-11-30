@@ -69,10 +69,16 @@ describe('isSenderAuthorized', () => {
     })).toBe(false)
   })
 
-  it('生产环境：只接受 file:// 页面', () => {
+  it('生产环境：只接受入口 file:// 页面', () => {
+    const entry = 'file:///C:/app/resources/app.asar/dist/vue/index.html'
+    // 有入口信息时按入口比对
     expect(isSenderAuthorized({
-      ...MAIN_WINDOW, senderUrl: 'file:///C:/app/resources/app.asar/dist/vue/index.html', isPackaged: true
+      ...MAIN_WINDOW, senderUrl: entry, isPackaged: true, allowedFileUrl: entry
     })).toBe(true)
+    // 拿不到入口信息时 fail-closed：不再"打包态放行任意 file://"
+    expect(isSenderAuthorized({
+      ...MAIN_WINDOW, senderUrl: entry, isPackaged: true
+    })).toBe(false)
     expect(isSenderAuthorized({
       ...MAIN_WINDOW, senderUrl: 'http://localhost:5173/', isPackaged: true
     })).toBe(false)
@@ -125,10 +131,12 @@ describe('isSenderAuthorized', () => {
     })).toBe(false)
   })
 
-  it('生产环境：未给出入口时回退为"任意 file://"（拿不到入口路径不能锁死应用）', () => {
+  it('生产环境：未给出入口时拒绝任意 file:// 页面（fail-closed）', () => {
+    // 入口路径由 resolveRendererIndexPath 纯拼接，正常不会失败；
+    // 万一失败，宁可自锁也不能让任意本地页面拿到 IPC 特权桥。
     expect(isSenderAuthorized({
       ...MAIN_WINDOW, senderUrl: 'file:///anywhere/index.html', isPackaged: true, allowedFileUrl: undefined
-    })).toBe(true)
+    })).toBe(false)
   })
 })
 

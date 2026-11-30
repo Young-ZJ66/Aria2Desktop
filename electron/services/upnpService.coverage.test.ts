@@ -1,4 +1,3 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
 /**
  * upnpService 网络原语的异常路径单测。
  *
@@ -10,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const state = vi.hoisted(() => ({
   getMode: 'ok' as 'ok' | 'huge' | 'timeout' | 'error',
-  soapMode: 'ok' as 'ok' | 'huge' | 'timeout' | 'error',
+  soapMode: 'ok' as 'ok' | 'huge' | 'timeout' | 'error' | 'ok-then-error',
   deviceXml: '<root><device><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl/IPConn</controlURL></service></device></root>',
   settingsThrows: false,
   createSocketThrows: false,
@@ -118,7 +117,7 @@ vi.mock('http', () => ({
               handlers.timeout?.()
               return
             }
-            if (state.soapMode === 'error') {
+            if (state.soapMode === 'error' || (state.soapMode === 'ok-then-error' && state.soapCalls > 2)) {
               handlers.error?.(new Error('soap refused'))
               return
             }
@@ -270,5 +269,29 @@ describe('upnpService 的网络异常收敛', () => {
 
     expect(status).toEqual({ state: 'idle' })
     expect(state.intervals).toHaveLength(0)
+  })
+
+  it('删除旧映射失败时静默清空本地记录', async () => {
+    state.soapMode = 'error'
+    const service = new UpnpService()
+    ;(service as any).activeMappings = [
+      { controlUrl: 'http://192.168.1.1:5000/ctl/IPConn', externalPort: 6999, protocol: 'TCP' }
+    ]
+    ;(service as any).deleteActiveMappings()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect((service as any).activeMappings).toEqual([])
+  })
+
+  it('映射成功后删除不再需要的旧条目，单条删除失败不影响结果', async () => {
+    state.soapMode = 'ok-then-error'
+    const service = new UpnpService()
+    ;(service as any).activeMappings = [
+      { controlUrl: 'http://192.168.1.1:5000/ctl/IPConn', externalPort: 6999, protocol: 'TCP' }
+    ]
+    const pending = service.mapNow()
+    feedGateway()
+    const status = await pending
+    expect(status.state).toBe('ok')
   })
 })

@@ -995,6 +995,16 @@ describe('文件对话框与资源管理器', () => {
       conflict: false
     })
   })
+
+  it('resolve-download-conflict 拒绝下载目录之外的路径（不能成为路径探测 oracle）', async () => {
+    const handlers = await registered()
+    // 下载目录之外：一律返回空结果，且不调用探测工具
+    expect(await handlers.get('resolve-download-conflict')!({}, 'E:/other', 'a.zip')).toEqual({ fileName: '', conflict: false })
+    expect(await handlers.get('resolve-download-conflict')!({}, '   ', 'a.zip')).toEqual({ fileName: '', conflict: false })
+    expect(await handlers.get('resolve-download-conflict')!({}, 'E:/downloads', '')).toEqual({ fileName: '', conflict: false })
+    // 下载目录内（含子目录）照旧透传
+    expect(await handlers.get('resolve-download-conflict')!({}, 'E:/downloads/sub', 'b.zip')).toEqual({ fileName: 'b.zip', conflict: false })
+  })
 })
 
 describe('导出 torrent 与解压', () => {
@@ -1254,6 +1264,32 @@ describe('托盘、主题与系统探测', () => {
     expect(windowController.setTaskbarProgress).toHaveBeenCalledWith(0.5, 'paused')
     handlers.get('set-taskbar-progress')!({}, 0.5)
     expect(windowController.setTaskbarProgress).toHaveBeenLastCalledWith(0.5, 'normal')
+  })
+
+  it('窗口类通道拒绝非法入参（不把 NaN / 非布尔值透传给 Electron API）', async () => {
+    const handlers = await registered()
+    windowController.setWindowTheme.mockClear()
+    windowController.setTaskbarProgress.mockClear()
+    expect(await handlers.get('set-window-theme')!({}, 'dark')).toEqual({ success: false, error: 'invalid_argument' })
+    expect(windowController.setWindowTheme).not.toHaveBeenCalled()
+    expect(await handlers.get('set-taskbar-progress')!({}, Number.NaN, 'normal')).toBeUndefined()
+    expect(await handlers.get('set-taskbar-progress')!({}, '0.5')).toBeUndefined()
+    expect(windowController.setTaskbarProgress).not.toHaveBeenCalled()
+    // 未知模式回落为 normal，不把任意字符串交给 setProgressBar
+    handlers.get('set-taskbar-progress')!({}, 0.5, 'bogus')
+    expect(windowController.setTaskbarProgress).toHaveBeenCalledWith(0.5, 'normal')
+  })
+
+  it('send-notification 丢弃非法标题并截断超长正文', async () => {
+    const handlers = await registered()
+    state.notifications.length = 0
+    state.notificationSupported = true
+    handlers.get('send-notification')!({}, '   ', 'body')
+    expect(state.notifications).toHaveLength(0)
+    handlers.get('send-notification')!({}, '标题', 'x'.repeat(1500))
+    expect(state.notifications).toHaveLength(1)
+    expect(state.notifications[0].title).toBe('标题')
+    expect(state.notifications[0].body).toHaveLength(1000)
   })
 
   it('detect-system-proxy 解析 HTTP 与 SOCKS 代理，直连时返回空串', async () => {

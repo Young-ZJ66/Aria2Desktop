@@ -28,6 +28,11 @@ const repoRoot = path.resolve(here, '..')
 
 const ANY_SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
 
+/** 把字面量转成可安全嵌进正则的形式（tag 里的 . 和 - 都是正则元字符/量词范围） */
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
 /** 注册表固定 tag = v + 完整版本 */
 export function pinnedTagFor(version) {
   return 'v' + String(version || '').trim()
@@ -82,7 +87,11 @@ export function rewriteFile(fileName, text, version) {
     if (current[1] === next) return null
     const oldTag = 'v' + current[1]
     const newTag = pinnedTagFor(next)
-    return text.split(oldTag).join(newTag)
+    // 为什么不用 split/join：v1.5.1 是 v1.5.10、v1.5.1-beta.1 的前缀，按子串替换会把
+    // 历史版本一起改坏（v1.5.10 → v1.6.00）。这里用负向前瞻要求 tag 后面不再跟版本号
+    // 字符，等价于「整个 tag 的边界」；句点不计入是因为 compare 链接写作 a...b。
+    const tagPattern = new RegExp(escapeRegExp(oldTag) + '(?![0-9A-Za-z-])', 'g')
+    return text.replace(tagPattern, newTag)
   }
 
   return null

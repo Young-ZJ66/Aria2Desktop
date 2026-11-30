@@ -5,6 +5,41 @@
 
 安装包与逐版本的完整发布说明见 [GitHub Releases](https://github.com/Young-ZJ66/Aria2Desktop/releases)。
 
+## [1.5.2] - 2026-11-30
+
+### 安全
+
+- Web 控制台改为服务端独立会话：每次登录创建独立会话（最多 100 个、8 小时过期），退出只吊销当前会话，SSE 在会话或令牌被吊销时立即断开。
+- Web 控制台增加登录与任务接口限流、非 GET 请求 Origin / Referer / Host 校验、反向代理下的 Secure Cookie 判定；畸形 Cookie / Host 返回 400。
+- 修复 Web 控制台 allowedIps 空 CIDR 被当成 /0 匹配全部 IPv4、localhost / ::1 规则失效；SSE 增加背压与 1 MiB 慢客户端断连；审计日志脱敏 URL 凭据并限制长度。
+- 扩展配对支持扩展 ID 白名单（未配置时兼容旧行为），确认框展示名称、ID、来源与授权范围；默认权限收窄为添加下载、读取任务、流媒体控制，删除任务需 tasks:delete。
+- 扩展消息处理校验发送方；保存配置时校验主机名、端口、路径与令牌格式。
+- Webhook 投递前解析 A/AAAA 并校验私网、回环、链路本地与 CGNAT 地址，3xx 不再跟随；签名密钥反查失败时直接失败，不再无签名投递。
+- 插件 worker 只继承白名单环境变量，插件 vm 禁用 eval / new Function；本地插件加载复验 SHA-256 与 Ed25519 签名，升级新增权限时强制停用并提示。
+- MCP 的 resources/read、prompts/get 补 tasks:read 校验，tools/call 未登记作用域直接拒绝。
+- IPC 入口改为 fail-closed，处理器异常统一转 failureValue 并记录日志；外部链接仅放行白名单站点；更新说明改纯文本渲染；CSP 在 index.html 与响应头统一。
+- 更新安装包路径限制在临时目录内，不再信任 update-state.json 的 downloadedPath；下载冲突目标限制在下载根目录内。
+- 补齐 Windows x64 / ia32 两枚 aria2c.exe 的 SHA-256 审计值。
+
+### 修复
+
+- 修复 MV3 扩展 Service Worker 冷启动时“拦截所有下载”间歇失效；移除未使用的 scripting 权限，解除配对时回收可选站点权限。
+- 修复关闭主窗口且托盘被关闭后进程仍常驻、窗口无法再被唤出的问题；关闭窗口前先确认托盘可用。
+- 修复渲染进程连续崩溃计数永不归零、稳定后偶发崩溃仍弹人工对话框的问题。
+- 修复流媒体下载并发上限在检查与登记之间的竞态，超过 3 条的请求不再穿透。
+- 修复自动重试不区分错误码、按任务名共享重试计数的问题，只对可恢复错误重试并按 gid 独立计数。
+- 修复插件市场与插件下载跟随重定向扩大 SSRF 面、插件升级保留旧启用状态导致权限静默扩张的问题。
+- 修复 Web 控制台退出登录静默失败、内部异常信息回显、SSE 慢客户端缓冲无上限的问题。
+- 移除任务列表六个行内操作约 110 行重复样板，拆分任务 Store 的五类职责为组合式函数与纯解析器，行为不变。
+- 修复 lint 配置：`--ignore-pattern .gitignore` 实际不读取 .gitignore，生成物目录被全量扫描（曾报 320,514 problems）；scripts 恢复 lint 覆盖，`lint` 不再默认 `--fix`，另设 `lint:fix`。
+- 修复版本号脚本对 v1.5.10 的前缀误判、扩展 CRX 候选路径只支持 Windows、dist 脚本缺少 `--publish never` 与引擎校验的问题。
+
+### 变更
+
+- 主进程 IpcController、extensionApiServer、webConsoleServer 按职责拆分，对外通道、签名与状态码保持不变。
+- 单元测试覆盖率提升至语句 99.88% / 分支 98.29% / 函数 100% / 行 99.96%；CI 阈值提高为语句 99.5 / 分支 97 / 函数 99.5 / 行 99.5，并新增 Linux 校验作业。
+- README 补充 ffmpeg 按需下载的 GPL / LGPL 说明；插件开发、Webhook 自动化、headless 与扩展文档同步实际权限模型和 CLI `--yes` 用法。
+
 ## [1.5.1] - 2026-11-23
 
 ### 变更

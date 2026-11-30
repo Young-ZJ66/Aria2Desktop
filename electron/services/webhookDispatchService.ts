@@ -13,6 +13,9 @@
  * - 载荷随条目落盘（契约里的 payload 字段）：重试时 aria2 可能已清掉任务，队列必须能独立重放；
  *   secret 不落盘（密钥写进 store 的明文 JSON 等于泄露），只在内存缓存，进程重启后
  *   按 url + method 从当前设置反查（见 resolveSecret）。
+ * - 投递目标是配置里填的任意地址，必须当不可信输入处理（SSRF）：投递前把域名解析出的
+ *   全部 A/AAAA 逐个判私网/回环（resolveProbeAllowed），请求固定 redirect:'manual'，
+ *   3xx 一律记失败不跟随——否则公网地址可以 302 到 127.0.0.1 或云元数据接口。
  */
 import { createHmac, randomUUID } from 'crypto'
 import { BrowserWindow } from 'electron'
@@ -20,6 +23,8 @@ import { mainError } from '../utils/mainErrorCopy'
 import { runtimeMainLocale } from '../utils/mainLocaleRuntime'
 import Store from 'electron-store'
 import { registerSecureHandler } from '../utils/ipcSecurity'
+import { resolveProbeAllowed } from '../utils/extensionApiCore'
+import type { ProbeLookup } from '../utils/extensionApiCore'
 import { getSettingsFresh } from '../utils/settingsAccessor'
 import { createLogger } from '../utils/logger'
 // 注意：主进程产物是 CJS，运行时无法解析 @/ 别名，必须用相对路径引入 src/shared
@@ -118,6 +123,18 @@ export function buildSignatureHeaders(secret: string, timestamp: number, body: s
 }
 
 /**
+ * 是否为重定向响应。
+ *
+ * redirect:'manual' 下浏览器/undici 有两种形态：正常返回的 3xx（status 300-399），
+ * 以及不透明重定向（type='opaqueredirect'、status 0）。两种都不能当成功处理。
+ */
+function isRedirectResponse(response: Response): boolean {
+  const type = (response as unknown as { type?: string }).type
+  if (type === 'opaqueredirect') return true
+  return response.status >= 300 && response.status < 400
+}
+
+/**
  * Webhook 投递队列服务。
  *
  * 单例由 main.ts 经 initWebhookDispatchService(store) 创建并接线；
@@ -126,6 +143,8 @@ export function buildSignatureHeaders(secret: string, timestamp: number, body: s
 export class WebhookDispatchService {
   private store: Store<StoreData>
   private fetcher: typeof fetch
+  /** 域名解析器：默认走 dns.promises.lookup；单测注入固定结果，避免碰真实 DNS */
+  private lookup?: ProbeLookup
   private timer: NodeJS.Timeout | null = null
   /** 进行中的一轮调度（ticker 与 kick 重叠时复用它，不并发跑第二轮） */
   private activeRound: Promise<void> | null = null
@@ -136,14 +155,26 @@ export class WebhookDispatchService {
   /**
    * 供 ipcSecurity 工厂使用的窗口取值器。
    *
-   * 本服务只需要 store（main.ts 不传 windowController），因此直接取当前窗口：
-   * 应用是单窗口结构（只有 WindowController 创建 BrowserWindow），取第一个即可。
+   * 由 main.ts 注入 `() => windowController.getMainWindow()`，与其它控制器同一口径。
+   * 不能取 `BrowserWindow.getAllWindows()[0]`：那是"碰巧第一个窗口"，
+   * 一旦将来出现第二个窗口（无头模式的隐藏窗口、更新提示窗等），
+   * 来源校验就会把非主窗口当作可信来源。未注入时退回旧行为仅用于单测。
    */
-  private windowRef = (): BrowserWindow | null => BrowserWindow.getAllWindows()[0] ?? null
+  private windowRef: () => BrowserWindow | null
 
-  constructor(store: Store<StoreData>, fetcher: typeof fetch = globalThis.fetch) {
+  /**
+   * @param lookup 域名解析器（只给单测注入用；不传则走真实 DNS，见 resolveProbeAllowed）
+   */
+  constructor(
+    store: Store<StoreData>,
+    fetcher: typeof fetch = globalThis.fetch,
+    getMainWindow?: () => BrowserWindow | null,
+    lookup?: ProbeLookup
+  ) {
     this.store = store
     this.fetcher = fetcher
+    this.lookup = lookup
+    this.windowRef = getMainWindow ?? (() => BrowserWindow.getAllWindows()[0] ?? null)
   }
 
   /**
@@ -305,12 +336,34 @@ export class WebhookDispatchService {
     // 重新读一次：调度用的快照可能已被 retry/clear/淘汰改动
     const entry = this.readQueue().find(item => item.id === id)
     if (!entry || entry.status !== 'pending') return
+    // SSRF 防线第一道：地址校验。webhook 地址来自完成规则配置，可以指向任意地址
+    // （云主机的 169.254.169.254 元数据接口、内网管理后台）。口径与扩展 API 的探测一致——
+    // 放行公网与局域网（用户常常自建接收服务），拒绝回环/链路本地/CGNAT。
+    // 字面量 IP 同步判掉；域名必须解析出全部 A/AAAA 再逐个判，否则「域名 → 127.0.0.1」
+    // 就能绕过。解析失败按拒绝处理（解析不了也连不上，且失败开放会给 DNS rebinding 留口子）。
+    // 这类地址重试一万次也不会成功，直接转 failed 等用户改配置。
+    const targetAllowed = await resolveProbeAllowed(entry.url, this.lookup)
+    if (!targetAllowed) {
+      this.failEntry(id, '目标地址属于私网/回环或无法解析，已阻止投递')
+      return
+    }
     // 先置 delivering 并落盘：进程若此刻被杀，重启后 initialize() 会把它复位重投
     this.patchEntry(id, { status: 'delivering' })
 
     const payload = (entry.payload as unknown as WebhookPayload | undefined) ?? this.reconstructPayload(entry)
     const body = entry.method === 'GET' ? '' : JSON.stringify(payload)
-    const secret = this.secrets.get(id) || this.resolveSecret(entry)
+    // 密钥取不到时不能猜：以前这里把反查异常吞成空串，等于静默降级成「无签名投递」，
+    // 接收方若只校验签名就会把伪造请求当成合法通知。宁可让本条转 failed 等人工重试。
+    let secret = this.secrets.get(id) ?? ''
+    if (!this.secrets.has(id)) {
+      try {
+        secret = this.resolveSecret(entry)
+      } catch (error) {
+        logger.warn('[Webhook] 反查签名密钥失败，已阻止本条投递', error)
+        this.failEntry(id, '签名密钥反查失败，已阻止无签名投递')
+        return
+      }
+    }
     const headers: Record<string, string> = {}
     if (entry.method !== 'GET') headers['Content-Type'] = 'application/json'
     if (secret) {
@@ -326,8 +379,16 @@ export class WebhookDispatchService {
         method: entry.method,
         headers,
         body: entry.method === 'GET' ? undefined : body,
-        signal: controller.signal
+        signal: controller.signal,
+        // SSRF 防线第二道：绝不自动跟随重定向。否则配置里的公网地址可以 302 到
+        // http://127.0.0.1/ 或云元数据接口，把上面的地址校验整个绕过去。
+        redirect: 'manual'
       })
+      if (isRedirectResponse(response)) {
+        // 3xx 一律按失败处理且不重试：重试只会再拿一次同样的 Location，白跑退避
+        this.failEntry(id, `HTTP ${response.status || '3xx'} 重定向被拒绝（不跟随跳转）`)
+        return
+      }
       if (response.ok) {
         this.removeEntry(id)
         return
@@ -360,6 +421,23 @@ export class WebhookDispatchService {
       logger.warn(`[Webhook] 投递失败，${computeBackoffMs(entry.baseDelaySeconds, entry.attempts) / 1000} 秒后重试: ${entry.url} (${message})`)
     }
     this.writeQueue(list)
+  }
+
+  /**
+   * 永久失败（不再重试）：用于配置层面就注定失败的条目（私网/回环地址）。
+   *
+   * 与 recordFailure 的区别：后者推进 attempts 并排下一次重试，这类条目怎么重试
+   * 都只会撞同一堵墙，留在 pending 里会让 ticker 每 15 秒白跑一轮。
+   */
+  private failEntry(id: string, message: string): void {
+    const list = this.readQueue()
+    const entry = list.find(item => item.id === id)
+    if (!entry) return
+    entry.status = 'failed'
+    entry.lastAttemptAt = Date.now()
+    entry.lastError = message
+    this.writeQueue(list)
+    logger.warn(`[Webhook] 投递被拒绝（${message}）: ${entry.url} (gid=${entry.gid})`)
   }
 
   /** 投递成功：移出队列并落盘，顺手丢掉内存里的载荷与密钥 */
@@ -402,20 +480,18 @@ export class WebhookDispatchService {
    * 反查签名密钥：队列条目契约里没有 secret 字段（密钥不该随队列落盘），
    * 正常路径用入队时缓存在内存里的值；进程重启后内存已空，则按 url + method
    * 到当前设置里的 webhook 动作中找回同一把密钥，保证续投的签名仍然有效。
+   *
+   * 读设置失败（store 未绑定等）直接抛给调用方，由 deliver 把本条转 failed：
+   * 不能退回「无签名投递」——那等于把一条本该带签名的通知降级成可伪造的明文请求。
    */
   private resolveSecret(entry: WebhookQueueEntry): string {
-    try {
-      for (const rule of getSettingsFresh().completionRules || []) {
-        for (const action of rule.actions || []) {
-          if (action.type !== 'webhook') continue
-          if (action.url !== entry.url) continue
-          if ((action.method === 'GET' ? 'GET' : 'POST') !== entry.method) continue
-          if (action.secret) return action.secret
-        }
+    for (const rule of getSettingsFresh().completionRules || []) {
+      for (const action of rule.actions || []) {
+        if (action.type !== 'webhook') continue
+        if (action.url !== entry.url) continue
+        if ((action.method === 'GET' ? 'GET' : 'POST') !== entry.method) continue
+        if (action.secret) return action.secret
       }
-    } catch (error) {
-      // store 未绑定等异常：视为该条目没有密钥，按无签名投递（接收方会自行拒绝）
-      logger.warn('[Webhook] 反查签名密钥失败，本条按无签名投递', error)
     }
     return ''
   }
@@ -467,9 +543,11 @@ let service: WebhookDispatchService | null = null
 /** 创建（或复用）单例：main.ts 在 store 创建之后、任何完成规则触发之前调用 */
 export function initWebhookDispatchService(
   store: Store<StoreData>,
-  fetcher: typeof fetch = globalThis.fetch
+  fetcher: typeof fetch = globalThis.fetch,
+  getMainWindow?: () => BrowserWindow | null,
+  lookup?: ProbeLookup
 ): WebhookDispatchService {
-  if (!service) service = new WebhookDispatchService(store, fetcher)
+  if (!service) service = new WebhookDispatchService(store, fetcher, getMainWindow, lookup)
   return service
 }
 

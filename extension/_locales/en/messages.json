@@ -768,5 +768,26 @@
         "content": "$3"
       }
     }
+  },
+  "invalidConfig": {
+    "message": "Invalid settings payload"
+  },
+  "invalidHost": {
+    "message": "Invalid host name or IP"
+  },
+  "saveConfigFailed": {
+    "message": "Failed to save settings, please retry"
+  },
+  "pairingNotAllowed": {
+    "message": "The app does not allow this extension to pair; check the allowlist in the app"
+  },
+  "snifferDegradedTitle": {
+    "message": "Network sniffing degraded"
+  },
+  "snifferDegraded": {
+    "message": "The webRequest permission is missing, so the sniffing list stays empty; other features keep working"
+  },
+  "initFailed": {
+    "message": "Initialization failed, please reopen the extension"
   }
 }

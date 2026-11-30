@@ -21,7 +21,7 @@
  * 升级 tag 时必须同时更新 DEFAULT_TRUSTED_PLUGIN_PUBLISHERS，
  * 否则新 tag 下的签名校验不过（这是有意的：密钥轮换要走发布流程）。
  */
-export const PLUGIN_REGISTRY_PINNED_TAG = 'v1.5.1'
+export const PLUGIN_REGISTRY_PINNED_TAG = 'v1.5.2'
 
 /** 官方插件市场注册表默认地址（pluginMarket.registryUrl 留空时使用，固定到 tag） */
 export const DEFAULT_PLUGIN_REGISTRY_URL =
@@ -171,6 +171,11 @@ export interface WebConsoleSettings {
   tlsCertPath?: string
   /** HTTPS 私钥（PEM 文件绝对路径） */
   tlsKeyPath?: string
+  /**
+   * 是否信任反向代理的 X-Forwarded-Proto（仅反代终止 TLS 时显式开启）。
+   * 开启后代理传来的 https 会让会话 Cookie 带上 Secure；伪造该头不会提升权限。
+   */
+  trustProxy?: boolean
 }
 
 export interface AppSettings {

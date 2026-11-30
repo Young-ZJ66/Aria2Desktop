@@ -13,7 +13,7 @@ Aria2Desktop 提供三种自动化入口，彼此独立、可以组合使用：
 1. 在设置 → RPC 与安全中确认已启用 HTTP 接口（默认端口 6801）并设置 RPC 密钥；
 2. 在 MCP 客户端中添加服务器，URL 为 http://127.0.0.1:6801/api/mcp ，
    Authorization 头为 Bearer <RPC 密钥>；
-3. 支持 22 个工具，覆盖任务添加/查询/暂停/恢复/删除、队列位置、全局限速、
+3. 支持 25 个工具，覆盖任务添加/查询/暂停/恢复/删除、队列位置、全局限速、
    最大并发、全局选项、Peer/服务器/文件列表、会话保存等；同时提供
    aria2://status/global 等 4 个 resources 与 download_summary、diagnose_downloads 两个 prompts。
 
@@ -32,9 +32,15 @@ curl 示例：
     node scripts/aria2-desktop-cli.mjs list waiting
     node scripts/aria2-desktop-cli.mjs add "https://example.com/file.iso" --fileName "custom.iso"
     node scripts/aria2-desktop-cli.mjs pause <gid>
-    node scripts/aria2-desktop-cli.mjs call change_task_position '{"gid":"<gid>","how":"POS_TOP"}'
+    node scripts/aria2-desktop-cli.mjs resume <gid>
+    node scripts/aria2-desktop-cli.mjs remove <gid> --yes
+    node scripts/aria2-desktop-cli.mjs call change_task_position '{"gid":"<gid>","how":"POS_SET","position":0}'
 
 接口地址可用 --url 或 ARIA2_DESKTOP_URL 覆盖（例如指向另一台机器上的无头实例）。
+
+`remove` 必须带 `--yes`：它会删除任务并清理已下载文件，CLI 据此向 `remove_task` 传
+`confirm: true`；不带确认参数时 CLI 直接报错退出，不会下发删除请求。`pause`/`resume`
+不需要确认。
 
 ## Webhook 完成规则
 
@@ -138,6 +144,9 @@ request.get_json）会把 body 解析成对象，再序列化回去时键顺序/
   失败条目）。应用重启后仍在队列里的条目会继续投递；进程异常退出时卡在"投递中"的条目
   会在下次启动时按待投递处理。
 - 失败不会影响下载本身：任务状态、文件落盘都不受投递结果影响。
+- 出于安全考虑，目标地址不允许是**回环或链路本地地址**（`127.0.0.1`、`localhost`、
+  `169.254.x.x`、`100.64.0.0/10` 等）：这类条目会直接记为失败、不重试。同一台机器上的
+  接收服务请让它监听局域网网卡，再用该网卡地址配置（局域网地址是允许的）。
 
 规则可以同时按分类、扩展名、任务状态匹配；同一条下载可依次执行移动、重命名、解压、
 打开、通知和 Webhook 多个动作。

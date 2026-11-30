@@ -189,6 +189,7 @@ npm install
 npm run dev          # 开发环境（Vue + Electron）
 npm run build        # 构建生产版本
 npm run test:run     # 单元测试
+npm run test:coverage # 单元测试 + v8 覆盖率（阈值：语句 99.5 / 分支 97 / 函数 99.5 / 行 99.5）
 npm run typecheck    # 类型检查（主进程 + 测试代码 + 渲染层）
 npm run test:e2e     # 端到端（真启动应用跑一遍下载/解压/设置）
 npm run test:e2e:extension  # 扩展多浏览器 smoke（自动发现本机 Chrome for Testing / Chromium / Edge）
@@ -219,6 +220,10 @@ npm run dist:linux:arm64  # 打包 Linux arm64 安装包
 
 本项目采用 [MIT License](LICENSE)。
 内置 Aria2 引擎的编译方式与 GPLv2 合规说明见 [resources/aria2/README.md](resources/aria2/README.md)。
+**ffmpeg 不随安装包分发**：涉及音视频合并时由用户按提示在应用内按需下载（Windows / Linux 使用 yt-dlp 官方推荐的
+[FFmpeg-Builds](https://github.com/yt-dlp/FFmpeg-Builds) GPL 构建并校验 SHA-256，macOS 复用系统 PATH 或 Homebrew 安装的版本）。
+因此本仓库的发布包不含 ffmpeg 二进制，GPL / LGPL 义务只落在用户实际安装的那份 ffmpeg 上；若你要二次分发包含 ffmpeg 的整包，
+请自行遵循其许可证。
 
 ## 致谢
 

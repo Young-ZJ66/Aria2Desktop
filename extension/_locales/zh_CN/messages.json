@@ -768,5 +768,26 @@
         "content": "$3"
       }
     }
+  },
+  "invalidConfig": {
+    "message": "配置格式不正确"
+  },
+  "invalidHost": {
+    "message": "主机名或 IP 格式不正确"
+  },
+  "saveConfigFailed": {
+    "message": "保存设置失败，请重试"
+  },
+  "pairingNotAllowed": {
+    "message": "应用未允许该扩展配对，请在应用中检查扩展白名单"
+  },
+  "snifferDegradedTitle": {
+    "message": "网络嗅探已降级"
+  },
+  "snifferDegraded": {
+    "message": "缺少 webRequest 权限，嗅探列表将为空；其余功能不受影响"
+  },
+  "initFailed": {
+    "message": "初始化失败，请重新打开扩展"
   }
 }

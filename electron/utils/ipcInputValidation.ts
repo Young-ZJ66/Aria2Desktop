@@ -308,6 +308,7 @@ function readWebConsoleSettings(value: unknown, field: string): WebConsoleSettin
   }
   if (value.tlsCertPath !== undefined) webConsole.tlsCertPath = readString(value.tlsCertPath, `${field}.tlsCertPath`, 4096)
   if (value.tlsKeyPath !== undefined) webConsole.tlsKeyPath = readString(value.tlsKeyPath, `${field}.tlsKeyPath`, 4096)
+  if (value.trustProxy !== undefined) webConsole.trustProxy = readBoolean(value.trustProxy, `${field}.trustProxy`)
   return webConsole
 }
 

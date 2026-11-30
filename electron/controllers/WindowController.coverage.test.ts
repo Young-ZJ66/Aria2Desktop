@@ -302,15 +302,18 @@ describe('导航判定的兜底', () => {
     expect(h.state.logs.warn).toHaveBeenCalled()
   })
 
-  it('入口路径归一化抛错时放行导航而不是全盘阻断', () => {
+  it('入口路径归一化抛错时按 fail-closed 阻断导航', () => {
     const controller = createController()
     const win = controller.createWindow() as unknown as WindowLike
     h.state.normalizeThrows = true
     const event = { preventDefault: vi.fn() }
     win.webContents.emit('will-navigate', event, 'file:///C:/Users/other/notes.html')
-    expect(event.preventDefault).not.toHaveBeenCalled()
+    // 判定失败时"放行"等于把导航白名单关掉：任何本地 HTML 都能进主窗口并拿到特权桥
+    expect(event.preventDefault).toHaveBeenCalledTimes(1)
     const api = controller as unknown as PrivateApi
-    expect(api.isAllowedNavigation('file:///C:/Users/other/notes.html')).toBe(true)
+    expect(api.isAllowedNavigation('file:///C:/Users/other/notes.html')).toBe(false)
+    // 失败必须留日志，否则线上只会表现为"点了没反应"
+    expect(h.state.logs.error).toHaveBeenCalled()
   })
 })
 

@@ -51,6 +51,10 @@ const h = vi.hoisted(() => {
     extensionDeps: null as Record<string, (...args: never[]) => unknown> | null,
     trayGaveUp: null as number | null,
     trayCleared: 0,
+    /** TrayController.getTray() 的返回值：单测里没有真实托盘 */
+    tray: null as unknown,
+    /** main.ts 注入给 WindowController 的托盘存活探测 */
+    trayActiveProvider: null as (() => boolean) | null,
     appliedConsole: 0,
     flagWriteThrows: false,
     rendererContentReady: true,
@@ -214,6 +218,9 @@ vi.mock('./controllers/WindowController', () => ({
     setOnRendererReady(callback: () => void) {
       h.state.rendererReadyCb = callback
     }
+    setTrayActiveProvider(provider: () => boolean) {
+      h.state.trayActiveProvider = provider
+    }
     async flushRendererData() {
       h.state.calls.push('flushRendererData')
     }
@@ -222,6 +229,9 @@ vi.mock('./controllers/WindowController', () => ({
 
 vi.mock('./controllers/TrayController', () => ({
   TrayController: class {
+    getTray() {
+      return h.state.tray
+    }
     setEngineGaveUp(attempts: number) {
       h.state.trayGaveUp = attempts
     }
@@ -473,6 +483,8 @@ beforeEach(() => {
   state.extensionDeps = null
   state.trayGaveUp = null
   state.trayCleared = 0
+  state.tray = null
+  state.trayActiveProvider = null
   state.appliedConsole = 0
   state.flagWriteThrows = false
   state.rendererContentReady = true

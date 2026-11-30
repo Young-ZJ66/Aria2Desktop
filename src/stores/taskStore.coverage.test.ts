@@ -160,7 +160,6 @@ function makeTask(gid: string, status: Aria2Task['status'], extra: Record<string
 function makeService(overrides: Record<string, unknown> = {}) {
   const handlers = new Map<string, Set<Handler>>()
   // 测试桩要能被逐个方法替换，统一用 any 方便按需覆盖
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const service: Record<string, any> = {
     multicall: vi.fn(async () => [
       [[...h.state.lists.active]],

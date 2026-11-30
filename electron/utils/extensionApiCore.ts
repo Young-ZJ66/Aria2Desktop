@@ -42,36 +42,198 @@ export function isAllowedDownloadUri(url: string): boolean {
   }
 }
 
+/** 主机名归一化：去掉 IPv6 方括号与首尾空白、转小写 */
+function normalizeHost(hostname: string): string {
+  return String(hostname ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '')
+}
+
+/**
+ * 解析 inet_aton 风格的 IPv4（含十进制/八进制/十六进制整数与简写），返回 4 个字节；不是 IPv4 返回 null。
+ *
+ * 为什么要自己再解析一遍：WHATWG URL 其实已把 2130706433、0x7f.1、0177.0.0.1 归一成
+ * 点分十进制，但 isBlockedIpLiteral 是对外导出的纯函数（webhook、测试、后续调用方都可能
+ * 直接拿原始字面量来问），只认点分十进制就会漏掉"换个写法就绕过"。
+ * 语义与 inet_aton 一致：最后一段吃掉剩余字节，前面的每段必须 <= 255。
+ */
+function parseIpv4Loose(host: string): number[] | null {
+  if (!/^[0-9a-fA-FxX.]+$/.test(host)) return null
+  const parts = host.split('.')
+  if (parts.length < 1 || parts.length > 4) return null
+  const values: number[] = []
+  for (const part of parts) {
+    if (!part) return null
+    let value: number
+    if (/^0[xX][0-9a-fA-F]+$/.test(part)) value = parseInt(part.slice(2), 16)
+    else if (/^0[0-7]+$/.test(part)) value = parseInt(part.slice(1), 8)
+    else if (/^\d+$/.test(part)) value = parseInt(part, 10)
+    else return null
+    if (!Number.isFinite(value) || value < 0) return null
+    values.push(value)
+  }
+  const tailBits = 8 * (5 - values.length)
+  for (let i = 0; i < values.length - 1; i++) {
+    if (values[i] > 255) return null
+  }
+  const tail = values[values.length - 1]
+  if (tail > 2 ** tailBits - 1) return null
+  let combined = tail
+  for (let i = 0; i < values.length - 1; i++) combined += values[i] * 2 ** (32 - 8 * (i + 1))
+  return [
+    Math.floor(combined / 2 ** 24) % 256,
+    Math.floor(combined / 2 ** 16) % 256,
+    Math.floor(combined / 2 ** 8) % 256,
+    combined % 256
+  ]
+}
+
+/**
+ * 解析 IPv6 字面量，返回 8 个 16 位分组；不是 IPv6 返回 null。
+ * 覆盖 :: 压缩、大小写、%zone（如 fe80::1%25eth0）与末尾内嵌 IPv4（::ffff:127.0.0.1）。
+ */
+function parseIpv6(input: string): number[] | null {
+  let host = String(input ?? '').toLowerCase()
+  const zone = host.indexOf('%')
+  if (zone >= 0) host = host.slice(0, zone)
+  if (!host.includes(':')) return null
+
+  // 末尾内嵌 IPv4：先换成两个 hextet，后续只按纯 IPv6 处理
+  if (host.includes('.')) {
+    const lastColon = host.lastIndexOf(':')
+    if (lastColon < 0) return null
+    const embedded = parseIpv4Loose(host.slice(lastColon + 1))
+    if (!embedded) return null
+    const hi = ((embedded[0] << 8) | embedded[1]).toString(16)
+    const lo = ((embedded[2] << 8) | embedded[3]).toString(16)
+    host = host.slice(0, lastColon + 1) + hi + ':' + lo
+  }
+
+  const halves = host.split('::')
+  if (halves.length > 2) return null
+  const head = halves[0] ? halves[0].split(':') : []
+  const rest = halves.length === 2 && halves[1] ? halves[1].split(':') : []
+  const groups = halves.length === 2
+    ? head.concat(new Array(Math.max(0, 8 - head.length - rest.length)).fill('0'), rest)
+    : head
+  if (groups.length !== 8) return null
+  const hextets: number[] = []
+  for (const group of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(group)) return null
+    hextets.push(parseInt(group, 16))
+  }
+  return hextets
+}
+
+/** IPv4 禁止段：0/8（含 0.0.0.0）、回环、链路本地+云元数据、CGNAT。私网按既有策略放行 */
+function isBlockedIpv4(bytes: readonly number[]): boolean {
+  const [a, b] = bytes
+  if (a === 0) return true
+  if (a === 127) return true
+  if (a === 169 && b === 254) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
+  return false
+}
+
+/**
+ * IPv6 禁止段：未指定/回环、链路本地 fe80::/10、组播 ff00::/8，
+ * 以及内嵌 IPv4 的 mapped/compatible 形态（::ffff:127.0.0.1 是绕过旧判定的经典写法）。
+ * fc00::/7（ULA）与 IPv4 私网同策略**放行**——它是 IPv6 的"局域网"，用户内网服务常见。
+ */
+function isBlockedIpv6(hextets: readonly number[]): boolean {
+  const [g0, , , , , g5, g6, g7] = hextets
+  const leadingZero = hextets.slice(0, 7).every(value => value === 0)
+  if (leadingZero) return g7 === 0 || g7 === 1
+  const mapped = hextets.slice(0, 5).every(value => value === 0) && g5 === 0xffff
+  const compatible = hextets.slice(0, 6).every(value => value === 0)
+  if (mapped || compatible) {
+    return isBlockedIpv4([(g6 >> 8) & 255, g6 & 255, (g7 >> 8) & 255, g7 & 255])
+  }
+  if ((g0 & 0xffc0) === 0xfe80) return true
+  if ((g0 & 0xff00) === 0xff00) return true
+  return false
+}
+
+function isIpLiteral(host: string): boolean {
+  return parseIpv6(host) !== null || parseIpv4Loose(host) !== null
+}
+
+/**
+ * 判定一个 IP 字面量是否属于"探测/投递不该访问"的地址段。
+ *
+ * 为什么导出：同步的 isProbeAllowed 只能看 URL 里写死的字面量，域名要等 DNS 解析完
+ * 才知道真实地址；webhook 投递与下载文件名探测必须用**同一套**判定，否则两条路径会分叉。
+ * 纯函数、可单测——判错一次就是 SSRF。
+ */
+export function isBlockedIpLiteral(input: string): boolean {
+  const host = normalizeHost(input)
+  if (!host) return false
+  const v6 = parseIpv6(host)
+  if (v6) return isBlockedIpv6(v6)
+  const v4 = parseIpv4Loose(host)
+  if (v4) return isBlockedIpv4(v4)
+  return false
+}
+
 /**
  * 是否允许为这个链接主动发出探测请求（读取 Content-Disposition）。
  *
  * 探测是"由本机向调用方给的地址发起请求"，属于 SSRF 面。这里只挡**明确无正当用途**的目标：
- * 回环地址、链路本地（含云元数据 169.254.169.254）、CGNAT 段与 .localhost。
- * **故意不挡局域网（10/172.16/192.168）**——用户从 NAS 下载是常见场景，
+ * 回环、未指定地址、链路本地（含云元数据 169.254.169.254）、CGNAT、组播与 .localhost，
+ * 并对 IPv4-mapped/compatible IPv6 与整数/八进制写法一并归一化判定。
+ * **故意不挡局域网（10/172.16/192.168 与 IPv6 ULA fc00::/7）**——用户从 NAS 下载是常见场景，
  * 挡掉会让这类链接拿不到真实文件名（探测失败只影响命名与分类，不影响下载本身）。
- * 真正的闸门仍是密钥鉴权，这里是纵深防御。
+ *
+ * 注意这是**同步**判定，只看 URL 字面量：域名是否指向内网要等解析后才知道，
+ * 需要完整防护的调用方请用 resolveProbeAllowed。真正的闸门仍是密钥鉴权，这里是纵深防御。
  */
 export function isProbeAllowed(url: string): boolean {
   try {
     const parsed = new URL(url)
     // 只有 http(s) 才谈得上探测（ftp/sftp/magnet 没有这个头）
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+    const host = normalizeHost(parsed.hostname)
+    if (!host) return false
     if (host === 'localhost' || host.endsWith('.localhost')) return false
-    if (host === '::1' || host.startsWith('fe80:')) return false
-
-    const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
-    if (ipv4) {
-      const a = Number(ipv4[1])
-      const b = Number(ipv4[2])
-      if (a === 0 || a === 127) return false
-      if (a === 169 && b === 254) return false
-      if (a === 100 && b >= 64 && b <= 127) return false
-    }
-    return true
+    return !isBlockedIpLiteral(host)
   } catch {
     return false
   }
+}
+
+/** DNS 解析器注入点：返回该主机名的全部 A/AAAA 地址（单测可替换，避免真实解析） */
+export type ProbeLookup = (hostname: string) => Promise<string[]>
+
+async function defaultProbeLookup(hostname: string): Promise<string[]> {
+  const dns = await import('dns')
+  const records = await dns.promises.lookup(hostname, { all: true, verbatim: true })
+  return records.map(record => record.address)
+}
+
+/**
+ * 带 DNS 校验的探测判定：先过 isProbeAllowed，再把主机名解析成**全部**地址逐条判定，
+ * 任意一条落在禁止段就拒绝（不能只看第一条——多 A 记录里混一条内网地址即可绕过）。
+ *
+ * 解析失败按拒绝处理：既然不知道会连到哪里，就不该替调用方发这个请求。
+ * 局限：本函数与真正的 fetch 是两次独立解析，理论上存在 DNS rebinding 窗口；
+ * 对"读文件名/发 webhook"这类低价值目标不构成现实威胁，调用方另需关闭重定向跟随。
+ */
+export async function resolveProbeAllowed(url: string, lookup: ProbeLookup = defaultProbeLookup): Promise<boolean> {
+  if (!isProbeAllowed(url)) return false
+  let host: string
+  try {
+    host = normalizeHost(new URL(url).hostname)
+  } catch {
+    return false
+  }
+  // 字面量已由同步判定覆盖；只有域名才需要解析
+  if (isIpLiteral(host)) return true
+  let addresses: string[]
+  try {
+    addresses = await lookup(host)
+  } catch {
+    return false
+  }
+  if (!Array.isArray(addresses) || addresses.length === 0) return false
+  return addresses.every(address => !isBlockedIpLiteral(address))
 }
 
 /**
@@ -273,25 +435,37 @@ function timingSafeEqualStr(a: string, b: string): boolean {
  * - 手动填密钥的旧配置继续可用（见 isAuthorizedExtensionRequestWithToken 的 via='secret'）。
  */
 
-/** 允许签发给扩展的能力范围（只列接口实际需要的，不做通用权限系统） */
+/**
+ * 允许签发给扩展的能力范围（只列接口实际需要的，不做通用权限系统）。
+ *
+ * tasks:control 与 tasks:delete 刻意分成两档：暂停/继续是"可恢复"的操作，
+ * 删除任务会丢进度（正在下载的分片作废），风险不同，不该共用一个 scope。
+ */
 export const EXTENSION_TOKEN_SCOPES = [
   /** 建下载任务（/api/add、/api/resolve） */
   'download:add',
   /** 读取任务列表（/api/tasks、/api/status） */
   'tasks:read',
-  /** 控制任务：暂停/继续/删除（/api/task） */
+  /** 控制任务：暂停/继续（/api/task 的 pause/resume） */
   'tasks:control',
+  /** 删除任务（/api/task 的 remove）——会丢进度，单独一档 */
+  'tasks:delete',
   /** 交给流媒体下载（/api/stream、/api/stream-tasks） */
   'stream:control'
 ] as const
 
 export type ExtensionTokenScope = (typeof EXTENSION_TOKEN_SCOPES)[number]
 
-/** 新配对默认授予的 scope：够用且不含删除类操作（删除任务仍走 tasks:control，需显式授予） */
+/**
+ * 新配对默认授予的 scope：最小可用集。
+ *
+ * 不含 tasks:control（暂停/继续）与 tasks:delete（删除）：默认凭据只能建任务、看列表、
+ * 交给流媒体，任何"改状态/丢进度"的操作都要用户在设置页显式勾选。
+ * 这与最小权限原则一致——配对弹窗里用户点的是"允许扩展添加下载"，不是"允许它删任务"。
+ */
 export const DEFAULT_EXTENSION_TOKEN_SCOPES: readonly ExtensionTokenScope[] = [
   'download:add',
   'tasks:read',
-  'tasks:control',
   'stream:control'
 ]
 

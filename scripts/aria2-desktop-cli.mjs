@@ -10,8 +10,10 @@
  *   ARIA2_DESKTOP_SECRET=... node scripts/aria2-desktop-cli.mjs list active
  *   ARIA2_DESKTOP_SECRET=... node scripts/aria2-desktop-cli.mjs add "https://example.com/file.iso"
  *   ARIA2_DESKTOP_SECRET=... node scripts/aria2-desktop-cli.mjs call set_speed_limit '{"download":"5M"}'
+ *   ARIA2_DESKTOP_SECRET=... node scripts/aria2-desktop-cli.mjs remove <gid> --yes
  *
- * 参数：--url <接口地址，默认 http://127.0.0.1:6801>、--secret <密钥>（也可用环境变量）
+ * 参数：--url <接口地址，默认 http://127.0.0.1:6801>、--secret <密钥>（也可用环境变量）、
+ *       --yes（仅 remove 需要：删除任务与已下载文件，必须显式确认）
  */
 
 import process from "node:process"
@@ -28,10 +30,22 @@ function takeOption(name, short) {
   return value
 }
 
+/**
+ * 布尔开关：只删自己一个 token。
+ * 不能复用 takeOption——它会连下一个参数一起吃掉，remove g1 --yes 会把 gid 吞掉。
+ */
+function takeFlag(name, short) {
+  const index = args.findIndex((arg) => arg === name || (short && arg === short))
+  if (index === -1) return false
+  args.splice(index, 1)
+  return true
+}
+
 baseUrl = takeOption("--url", "-u") || baseUrl
 secret = takeOption("--secret", "-s") || secret
 
 const command = args.shift()
+const confirmRemove = takeFlag("--yes", "-y")
 let rpcId = 0
 
 async function mcp(method, params) {
@@ -70,6 +84,7 @@ async function main() {
   if (!command || command === "help" || command === "--help") {
     console.log("用法：node scripts/aria2-desktop-cli.mjs <tools|stats|list|add|pause|resume|remove|call> [参数]")
     console.log("环境变量：ARIA2_DESKTOP_SECRET（必需）、ARIA2_DESKTOP_URL（可选）")
+    console.log("remove 需要 --yes：会删除任务并清理已下载文件")
     return
   }
 
@@ -112,8 +127,15 @@ async function main() {
 
   if (["pause", "resume", "remove"].includes(command)) {
     if (!args[0]) throw new Error(command + " 需要 gid")
-    const toolName = { pause: "pause_task", resume: "resume_task", remove: "remove_task" }[command]
-    await callTool(toolName, { gid: args[0] })
+    const gid = args[0]
+    if (command === "remove") {
+      // remove_task 会删除任务并清理已下载文件，MCP 侧要求 confirm:true。
+      // CLI 用 --yes 做显式确认：脚本里一句 remove 不该悄悄把文件删掉。
+      if (!confirmRemove) throw new Error("remove 会删除任务及其已下载文件，请加 --yes 确认")
+      await callTool("remove_task", { gid, confirm: true })
+      return
+    }
+    await callTool(command === "pause" ? "pause_task" : "resume_task", { gid })
     return
   }
 

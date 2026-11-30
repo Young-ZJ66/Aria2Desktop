@@ -53,10 +53,22 @@ function invokedChannels() {
   return [...read('electron/preload.ts').matchAll(/ipcRenderer\.invoke\('([^']+)'/g)].map(m => m[1])
 }
 
-/** 主进程注册的通道名：泛型参数里可能含 '>'，所以不解析泛型，只取调用后的第一个字符串字面量 */
+/**
+ * 主进程注册的通道名：泛型参数里可能含 '>'，所以不解析泛型，只取调用括号后的第一个字符串字面量。
+ *
+ * 两种调用形态都要认：
+ * - 控制器里直接 `registerSecureHandler('channel', ...)`（Aria2Controller 等）
+ * - IpcController 的领域模块里 `ctx.handle('channel', ...)` / `ctx.handle<...>('channel', ...)`
+ *   （ctx.handle 就是 registerSecureHandler 的别名，见 IpcController.createHandlerContext）
+ * 只匹配「调用括号 + 字符串」，避免把 `handle: typeof registerSecureHandler` 这类声明误当成注册。
+ */
 function registeredChannels() {
   const source = mainProcessSources()
-  return [...source.matchAll(/registerSecureHandler[\s\S]{0,300}?'([\w:-]+)'/g)].map(m => m[1])
+  const patterns = [
+    /registerSecureHandler(?:<[\s\S]{0,200}?>)?\(\s*'([\w:-]+)'/g,
+    /ctx\.handle(?:<[\s\S]{0,200}?>)?\(\s*'([\w:-]+)'/g
+  ]
+  return patterns.flatMap(pattern => [...source.matchAll(pattern)].map(match => match[1]))
 }
 
 describe('preload 与类型声明的接口面', () => {

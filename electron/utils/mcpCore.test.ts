@@ -249,6 +249,22 @@ describe('MCP 工具标注与权限', () => {
     }
   })
 
+  it('要求 confirm 的工具必须同时标 destructiveHint（客户端才知道要弹确认）', () => {
+    const byName = new Map(MCP_TOOLS.map(t => [t.name, t]))
+    for (const name of MCP_CONFIRM_REQUIRED_TOOLS) {
+      expect(byName.get(name)?.annotations?.destructiveHint, name + ' 要求 confirm 却没标 destructiveHint').toBe(true)
+    }
+    // pause_all 会暂停整个队列（含正在下载的任务），此前漏标
+    expect(byName.get('pause_all')?.annotations?.destructiveHint).toBe(true)
+  })
+
+  it('change_task_position 的 position 是必填（与 schema required 对齐）', () => {
+    const tool = MCP_TOOLS.find(t => t.name === 'change_task_position')
+    expect(tool?.inputSchema.required).toContain('position')
+    const props = tool?.inputSchema.properties as Record<string, unknown>
+    expect(props.position).toBeTruthy()
+  })
+
   it('optConfirm 只接受布尔 true', () => {
     expect(optConfirm({ confirm: true })).toBe(true)
     expect(optConfirm({ confirm: 'true' })).toBe(false)

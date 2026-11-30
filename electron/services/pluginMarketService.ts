@@ -67,13 +67,19 @@ export class PluginMarketService {
       const timer = setTimeout(() => controller.abort(), 15000)
       let response: Response
       try {
+        // 低1：注册表返回的是"插件清单"，跟随 3xx 会让已校验的 https 地址被远端
+        // 换成一个任意（甚至 http/内网）地址。固定 manual，3xx 一律拒绝并要求配置
+        // 最终地址；这样"注册表 URL 可信"这条前提才成立。
         response = await fetch(registryUrl, {
           signal: controller.signal,
-          redirect: 'follow',
+          redirect: 'manual',
           headers: { 'Accept': 'application/json' }
         })
       } finally {
         clearTimeout(timer)
+      }
+      if (response.status >= 300 && response.status < 400) {
+        return { success: false, plugins: [], error: 'REDIRECT_NOT_ALLOWED' }
       }
       if (!response.ok) return { success: false, plugins: [], error: `HTTP_${response.status}` }
       const contentLength = Number(response.headers.get('content-length') || 0)

@@ -72,7 +72,7 @@ export function zsyncPatternFor(fileName) {
 /** 生成 gh-releases-zsync 更新信息字符串。 */
 export function buildUpdateInfo({ owner, repo, channel, zsyncPattern }) {
   const parts = [owner, repo, channel, zsyncPattern]
-  if (parts.some((p) => p == null || p === '' || p.includes('|'))) {
+  if (parts.some((p) => p === null || p === undefined || p === '' || p.includes('|'))) {
     throw new Error('update information 各段不能为空或包含「|」')
   }
   return ['gh-releases-zsync', owner, repo, channel, zsyncPattern].join('|')

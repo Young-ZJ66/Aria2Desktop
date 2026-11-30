@@ -491,6 +491,19 @@ describe('restartAndInstall', () => {
     expect(await controller.restartAndInstall()).toEqual({ success: false, error: 'Installer not downloaded' })
   })
 
+  it('拒绝临时目录之外的安装包路径（update-state.json 可被外部改写）', async () => {
+    const outside = path.join(h.state.userDataDir, 'evil.exe')
+    fs.writeFileSync(outside, INSTALLER_CONTENT)
+    const { UpdateController } = await loadController()
+    const controller = createController(UpdateController)
+    internals(controller).downloadedPath = outside
+    internals(controller).downloadedVersion = '1.5.0'
+    const result = await (controller as { restartAndInstall: () => Promise<Record<string, unknown>> }).restartAndInstall()
+    expect(result).toEqual({ success: false, error: 'Installer path rejected' })
+    expect(h.openPath).not.toHaveBeenCalled()
+    expect(h.exit).not.toHaveBeenCalled()
+  })
+
   it('启动安装程序失败时返回错误且不退出', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const installer = path.join(h.state.tempDir, INSTALLER_FILE)

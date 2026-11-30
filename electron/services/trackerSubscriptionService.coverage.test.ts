@@ -263,3 +263,36 @@ describe('TrackerSubscriptionService 的 IPC 通道', () => {
     expect(result).toMatchObject({ success: true, count: 1, csv: 'udp://a.example:1337/announce' })
   })
 })
+
+describe('TrackerSubscriptionService 自动更新的 rejection 兜底', () => {
+  it('启动补拉失败被吞掉且不影响定时器', async () => {
+    const { service } = makeService({ trackerSubscription: { autoUpdate: true, lastUpdate: null } })
+    const update = vi.spyOn(service, 'update').mockRejectedValue(new Error('startup-down'))
+    service.initialize()
+    await flush()
+    expect(update).toHaveBeenCalledTimes(1)
+    service.shutdown()
+  })
+
+  it('开启自动更新时立即拉取失败被吞掉', async () => {
+    const { service } = makeService({ trackerSubscription: { autoUpdate: false } })
+    const update = vi.spyOn(service, 'update').mockRejectedValue(new Error('toggle-down'))
+    service.setAutoUpdate(true)
+    await flush()
+    expect(update).toHaveBeenCalledTimes(1)
+    service.shutdown()
+  })
+
+  it('定时器到点拉取失败后仍安排下一轮', async () => {
+    const { service } = makeService({
+      trackerSubscription: { autoUpdate: true, lastUpdate: new Date().toISOString(), customSources: [SOURCE] }
+    })
+    service.initialize()
+    const update = vi.spyOn(service, 'update').mockRejectedValue(new Error('timer-down'))
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000)
+    await flush()
+    expect(update).toHaveBeenCalledTimes(1)
+    expect(vi.getTimerCount()).toBe(1)
+    service.shutdown()
+  })
+})

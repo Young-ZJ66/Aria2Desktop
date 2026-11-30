@@ -431,3 +431,92 @@ describe('插件宿主：错误序列化与受跟踪定时器', () => {
   })
 })
 
+/**
+ * 沙箱加固（高2）：不再注入宿主内建、桥接对象去原型、禁用动态代码。
+ *
+ * 这些断言只验证"最廉价的逃逸链已断"，不宣称 vm 是安全边界（见 pluginHost.ts 文件头）：
+ * 真正的隔离来自独立 utilityProcess，插件仍按"与本机用户等权代码"对待。
+ */
+describe('插件宿主：沙箱加固（无宿主内建 / 桥接去原型 / 禁用动态代码）', () => {
+  beforeEach(async () => {
+    await loadHost()
+  })
+
+  afterEach(() => {
+    delete (process as unknown as Record<string, unknown>).parentPort
+    vi.restoreAllMocks()
+  })
+
+  it('插件拿到的 Object/Function 不是宿主内建（constructor 链拿不到 process）', async () => {
+    load(`
+      module.exports = {
+        onActivate() {
+          var escaped = 'threw'
+          try {
+            escaped = typeof ({}).constructor.constructor('return process')()
+          } catch (error) {
+            escaped = 'threw:' + error.name
+          }
+          notify.send('escape', escaped)
+        }
+      }
+    `)
+    await flush()
+    // 注入宿主 Object 时这里会是 'object'（拿到宿主 process）；现在要么拿不到
+    // 宿主的 Function（undefined），要么被 codeGeneration 拦成 EvalError。
+    expect(['undefined', 'threw:EvalError']).toContain(last('notify')?.body)
+  })
+
+  it('eval / new Function 被 codeGeneration 拒绝', async () => {
+    load(`
+      module.exports = {
+        onActivate() {
+          var results = []
+          try { eval('1 + 1') } catch (error) { results.push('eval:' + error.name) }
+          try { new Function('return 1')() } catch (error) { results.push('Function:' + error.name) }
+          notify.send('dynamic-code', results.join(','))
+        }
+      }
+    `)
+    await flush()
+    expect(String(last('notify')?.body)).toContain('eval:EvalError')
+    expect(String(last('notify')?.body)).toContain('Function:EvalError')
+  })
+
+  it('桥接函数与 module/exports 都没有宿主 constructor', async () => {
+    load(`
+      module.exports = {
+        onActivate() {
+          notify.send('prototypes', [
+            String(notify.send.constructor),
+            String(console.log.constructor),
+            String(aria2.getGlobalStat.constructor),
+            String(settings.get.constructor),
+            String(module.constructor),
+            String(exports.constructor)
+          ].join('|'))
+        }
+      }
+    `)
+    await flush()
+    expect(last('notify')?.body).toBe('undefined|undefined|undefined|undefined|undefined|undefined')
+  })
+
+  it('API 返回的 thenable 也不泄漏宿主 Promise 原型', async () => {
+    load(`
+      module.exports = {
+        onActivate() {
+          var pending = aria2.getGlobalStat()
+          notify.send('thenable', [
+            String(pending.then.constructor),
+            String(pending.catch.constructor),
+            typeof pending.then
+          ].join('|'))
+        }
+      }
+    `)
+    await flush()
+    expect(last('notify')?.body).toBe('undefined|undefined|function')
+  })
+})
+

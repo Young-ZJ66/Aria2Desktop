@@ -13,7 +13,6 @@
  * 用法：node scripts/e2e/extension-browsers.mjs
  */
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createReporter } from './lib/cdp.mjs'

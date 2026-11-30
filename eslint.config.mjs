@@ -10,6 +10,8 @@ export default withVueTs(
       'dist/**',
       'release/**',
       'test-results/**',
+      'coverage/**',
+      'deliverables/**',
       '.ui-audit/**',
       'data/**',
       '.vscode/**',
@@ -29,8 +31,7 @@ export default withVueTs(
       'index.html',
       'eslint_output.txt',
       'src/types/*.d.ts',
-      'src/i18n/types.d.ts',
-      'scripts/**'
+      'src/i18n/types.d.ts'
     ]
   },
 
@@ -93,6 +94,16 @@ export default withVueTs(
     }
   },
 
+  // ── 测试文件 ──
+  // 测试里大量用 any 构造最小替身（半个 store、半个 BrowserWindow、任意错误码），
+  // 逐个补齐类型只会让用例更难读，而这些代码不进产物；生产代码依旧保持零 any。
+  {
+    files: ['**/*.test.ts', '**/*.test.mts', '**/*.test.mjs', '**/*.spec.ts'],
+    rules: {
+      '@typescript-eslint/no-explicit-any': 'off'
+    }
+  },
+
   // ── 浏览器扩展与插件（MV3 Service Worker / 沙箱脚本：浏览器 + chrome 全局变量） ──
   {
     files: ['extension/**/*.js', 'plugins/**/*.js'],
@@ -132,6 +143,64 @@ export default withVueTs(
     },
     rules: {
       'no-console': 'off'
+    }
+  },
+
+  // ── 发布脚本（scripts/**）：Node 环境 ──
+  // 这些脚本是构建/发布链路的唯一执行体（版本号、打包、哈希校验），此前被 ignores 整段排除，
+  // 等于没有任何静态检查。这里启用基础规则并手写最小 Node 全局集合——项目未引入 globals
+  // 包，为一份配置新增依赖不划算。
+  // 只要求"不出错"（未定义变量、可疑写法），排版类规则交给 lint:fix 统一处理。
+  {
+    files: ['scripts/**/*.mjs', 'scripts/**/*.ts'],
+    languageOptions: {
+      globals: {
+        process: 'readonly',
+        console: 'readonly',
+        Buffer: 'readonly',
+        __dirname: 'readonly',
+        __filename: 'readonly',
+        module: 'writable',
+        require: 'readonly',
+        exports: 'writable',
+        setTimeout: 'readonly',
+        clearTimeout: 'readonly',
+        setInterval: 'readonly',
+        clearInterval: 'readonly',
+        URL: 'readonly',
+        URLSearchParams: 'readonly',
+        fetch: 'readonly',
+        TextDecoder: 'readonly',
+        TextEncoder: 'readonly',
+        Response: 'readonly',
+        Request: 'readonly',
+        Headers: 'readonly',
+        FormData: 'readonly',
+        AbortController: 'readonly',
+        AbortSignal: 'readonly',
+        // Node 18+ 内置，但不在 ESLint 默认的 es2021 globals 里
+        WebSocket: 'readonly',
+        queueMicrotask: 'readonly',
+        structuredClone: 'readonly',
+        crypto: 'readonly',
+        performance: 'readonly',
+        Blob: 'readonly',
+        File: 'readonly',
+        atob: 'readonly',
+        btoa: 'readonly'
+      }
+    },
+    rules: {
+      // 脚本的输出就是给 CI 和人看的，console 是正常用法
+      'no-console': 'off',
+      // 这批脚本早于 lint 接入，排版风格与 src 不一致；先只保证"不出错"（未定义变量、
+      // 可疑比较、无效写法），排版规则留给后续单独整理，避免一次改动几十个历史文件。
+      'indent': 'off',
+      'quotes': 'off',
+      'semi': 'off',
+      'comma-dangle': 'off',
+      'no-trailing-spaces': 'off',
+      'eol-last': 'off'
     }
   },
 

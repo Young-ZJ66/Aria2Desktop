@@ -26,6 +26,8 @@ const h = vi.hoisted(() => {
     completionThrows: false,
     /** 全局限速（字节/秒）：0 表示不限速，用例按需覆盖 */
     limitRateBytes: 0,
+    /** 非空时 ffmpeg 探测会挂起，直到用例释放：用于制造「准备阶段」的并发窗口 */
+    ffmpegGate: null as Promise<void> | null,
     tempRoot: '',
     logs: { info: [] as any[], warn: [] as any[], error: [] as any[] }
   }
@@ -104,7 +106,10 @@ vi.mock('electron-log/main', () => {
 vi.mock('./ytdlpService', () => ({ getYtdlpExecutablePath: () => '/fake/yt-dlp' }))
 
 vi.mock('./ffmpegService', () => ({
-  checkFfmpegAvailable: async () => ({ available: state.ffmpegAvailable }),
+  checkFfmpegAvailable: async () => {
+    if (state.ffmpegGate) await state.ffmpegGate
+    return { available: state.ffmpegAvailable }
+  },
   getFfmpegLocation: () => '/fake/ffmpeg'
 }))
 
@@ -192,6 +197,7 @@ beforeEach(() => {
   state.completionCalls.length = 0
   state.completionThrows = false
   state.ffmpegAvailable = true
+  state.ffmpegGate = null
   state.limitRateBytes = 0
   state.notificationSupported = false
   state.trashError = null
@@ -263,6 +269,25 @@ describe('startStreamDownload：请求前置校验', () => {
     expect(rejected.success).toBe(false)
     expect(rejected.code).toBe('too_many_downloads')
     expect(state.spawnCalls).toHaveLength(MAX_CONCURRENT_STREAM_DOWNLOADS)
+  })
+
+  it('并发请求在准备阶段就占住名额（检查与登记之间没有空档）', async () => {
+    let release!: () => void
+    state.ffmpegGate = new Promise<void>((resolve) => { release = resolve })
+    // 四条请求同时进入：前三条在 ffmpeg 探测（挂起）时就必须占住名额，
+    // 否则它们会一起通过上限检查，等探测结束全部登记成功，突破并发上限。
+    const requests = [0, 1, 2, 3].map((i) =>
+      startStreamDownload(
+        makeRequest({ formatId: undefined, merge: true, url: `https://example.com/race${i}` }),
+        makeEvents().onEvent
+      )
+    )
+    // 四条请求的并发检查都在同一轮同步执行完后才放行 ffmpeg 探测
+    release()
+    const results = await Promise.all(requests)
+    expect(results.filter((result) => result.success)).toHaveLength(MAX_CONCURRENT_STREAM_DOWNLOADS)
+    const rejectedByLimit = results.filter((result) => !result.success && result.code === 'too_many_downloads')
+    expect(rejectedByLimit).toHaveLength(1)
   })
 
   it('输出目录建不出来时返回可读错误（父级是个文件）', async () => {

@@ -16,6 +16,8 @@ describe('isAllowedExternalUrl', () => {
     expect(isAllowedExternalUrl('https://microsoftedge.microsoft.com/addons/detail/x/y')).toBe(true)
     expect(isAllowedExternalUrl('https://www.microsoftedge.microsoft.com/x')).toBe(true)
     expect(isAllowedExternalUrl('https://MICROSOFTEDGE.MICROSOFT.COM/x')).toBe(true)
+    // GitHub Releases：更新弹窗里的「前往下载」按钮要能打开它
+    expect(isAllowedExternalUrl('https://github.com/Young-ZJ66/Aria2Desktop/releases')).toBe(true)
   })
 
   it('仿冒域名一律拒绝（白名单匹配必须是完整标签，不能只看前缀/后缀）', () => {
@@ -26,9 +28,11 @@ describe('isAllowedExternalUrl', () => {
     expect(isAllowedExternalUrl('https://notmicrosoftedge.microsoft.com/x')).toBe(false)
   })
 
-  it('白名单之外的站点拒绝', () => {
-    expect(isAllowedExternalUrl('https://github.com/Young-ZJ66/Aria2Desktop')).toBe(false)
+  it('白名单之外的站点拒绝（不能退化成"任意 https"）', () => {
+    expect(isAllowedExternalUrl('https://gitlab.com/Young-ZJ66/Aria2Desktop')).toBe(false)
     expect(isAllowedExternalUrl('https://chromewebstore.google.com/detail/x/y')).toBe(false)
+    // 白名单主机的兄弟域名不放行：完整标签匹配不能靠后缀
+    expect(isAllowedExternalUrl('https://github.io/Young-ZJ66')).toBe(false)
   })
 
   it('只放行 https：http 与文件/脚本/自定义协议一律拒绝', () => {

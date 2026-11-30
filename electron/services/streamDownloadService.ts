@@ -51,6 +51,8 @@ const PROGRESS_TEMPLATE =
 
 /** 进行中的下载（允许多条并发：App 流媒体页与扩展整页下载都可能发起） */
 const activeDownloads = new Map<string, ActiveDownload>()
+/** 已通过并发检查、但还没登记进 activeDownloads 的启动中名额 */
+let pendingStreamStarts = 0
 
 /**
  * 同时运行的 yt-dlp 进程上限。
@@ -459,6 +461,65 @@ export function buildStreamArgs(
   return args
 }
 
+/** 预占并发名额之后的准备工作（含 await）；失败返回可直接回给渲染层的结果 */
+type PreparedStreamDownload =
+  | { ok: true; id: string; finalPathFile: string; titleFile: string; tempDir: string }
+  | { ok: false; result: StreamDownloadStartResult }
+
+/**
+ * ffmpeg 探测 + 创建输出目录 + 临时目录与路径标记文件。
+ *
+ * 抽成独立函数的唯一目的：让并发名额的「检查 → 占用」之间不夹 await。
+ * 调用方先同步预占名额，再把这段耗时的准备放进来执行，最后在 finally 里归还。
+ */
+async function prepareStreamDownload(
+  request: StreamDownloadRequest,
+  needsFfmpeg: boolean
+): Promise<PreparedStreamDownload> {
+  if (needsFfmpeg) {
+    const ffmpeg = await checkFfmpegAvailable()
+    if (!ffmpeg.available) {
+      return {
+        ok: false,
+        result: { success: false, code: 'ffmpeg_missing', error: streamDownloadError(streamLocale(), 'ffmpeg-missing') }
+      }
+    }
+  }
+
+  try {
+    fs.mkdirSync(request.outputDir, { recursive: true })
+  } catch (error) {
+    return {
+      ok: false,
+      result: {
+        success: false,
+        code: 'invalid_request',
+        error: streamDownloadError(streamLocale(), 'create-output-dir', error instanceof Error ? error.message : String(error))
+      }
+    }
+  }
+
+  const id = `sd-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+  const finalPathFile = path.join(app.getPath('temp'), `ytdlp-final-${id}.txt`)
+  fs.rmSync(finalPathFile, { force: true })
+  const titleFile = path.join(app.getPath('temp'), `ytdlp-title-${id}.txt`)
+  fs.rmSync(titleFile, { force: true })
+  let tempDir: string
+  try {
+    tempDir = fs.mkdtempSync(path.join(app.getPath('temp'), 'aria2desktop-stream-'))
+  } catch (error) {
+    return {
+      ok: false,
+      result: {
+        success: false,
+        code: 'invalid_request',
+        error: streamDownloadError(streamLocale(), 'create-temp-dir', error instanceof Error ? error.message : String(error))
+      }
+    }
+  }
+  return { ok: true, id, finalPathFile, titleFile, tempDir }
+}
+
 export async function startStreamDownload(
   request: StreamDownloadRequest,
   onEvent: (event: StreamDownloadEvent) => void
@@ -487,7 +548,10 @@ export async function startStreamDownload(
   if (cookieError) {
     return { success: false, code: 'invalid_request', error: cookieError }
   }
-  if (activeStreamDownloadCount() >= MAX_CONCURRENT_STREAM_DOWNLOADS) {
+  // 并发名额的「检查 + 占用」必须原子：下面的 ffmpeg 探测、创建目录里都有 await，
+  // 若等到 activeDownloads.set() 时才登记，多个并发请求能同时通过上限检查（真的超跑）。
+  // 这里用同步计数器预占，登记进 activeDownloads 后再归还（见 finally）。
+  if (activeStreamDownloadCount() + pendingStreamStarts >= MAX_CONCURRENT_STREAM_DOWNLOADS) {
     return {
       success: false,
       code: 'too_many_downloads',
@@ -499,42 +563,17 @@ export async function startStreamDownload(
   // 产生冗余但合法的表达式；旧单格式 id（如 137）仍需要 +bestaudio/best 兜底音轨
   const merge = hasFormatId ? request.merge !== false : true
   const needsFfmpeg = merge || request.extractAudio === true || request.subtitle?.enabled === true
-  if (needsFfmpeg) {
-    const ffmpeg = await checkFfmpegAvailable()
-    if (!ffmpeg.available) {
-      return {
-        success: false,
-        code: 'ffmpeg_missing',
-        error: streamDownloadError(streamLocale(), 'ffmpeg-missing')
-      }
-    }
-  }
-
+  pendingStreamStarts += 1
+  let prepared: PreparedStreamDownload
   try {
-    fs.mkdirSync(request.outputDir, { recursive: true })
-  } catch (error) {
-    return {
-      success: false,
-      code: 'invalid_request',
-      error: streamDownloadError(streamLocale(), 'create-output-dir', error instanceof Error ? error.message : String(error))
-    }
+    prepared = await prepareStreamDownload(request, needsFfmpeg)
+  } finally {
+    // 成功路径上 activeDownloads 已登记（真实记录接管计数），失败路径直接归还；
+    // finally 退出到下面的 set() 之间没有 await，其他请求无法插进来
+    pendingStreamStarts -= 1
   }
-
-  const id = `sd-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
-  const finalPathFile = path.join(app.getPath('temp'), `ytdlp-final-${id}.txt`)
-  fs.rmSync(finalPathFile, { force: true })
-  const titleFile = path.join(app.getPath('temp'), `ytdlp-title-${id}.txt`)
-  fs.rmSync(titleFile, { force: true })
-  let tempDir: string
-  try {
-    tempDir = fs.mkdtempSync(path.join(app.getPath('temp'), 'aria2desktop-stream-'))
-  } catch (error) {
-    return {
-      success: false,
-      code: 'invalid_request',
-      error: streamDownloadError(streamLocale(), 'create-temp-dir', error instanceof Error ? error.message : String(error))
-    }
-  }
+  if (!prepared.ok) return prepared.result
+  const { id, finalPathFile, titleFile, tempDir } = prepared
 
   // ffmpeg 路径：merge/转码/字幕转换任一需要时就带上，让 yt-dlp 找得到同目录的 ffmpeg
   const ffmpegLocation = needsFfmpeg ? getFfmpegLocation() : ''

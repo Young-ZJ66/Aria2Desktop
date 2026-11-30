@@ -111,9 +111,17 @@ export function isSenderAuthorized(input: SenderAuthInput): boolean {
 function isAllowedFileSender(input: SenderAuthInput): boolean {
   if (!input.senderUrl.startsWith('file://')) return false
 
-  // 拿不到入口路径时的保守策略：打包态放行（宁可保持可用，也不能把应用锁死），
-  // 开发态维持严格——那个模式本来就应该由 dev server 提供页面。
-  if (!input.allowedFileUrl) return input.isPackaged
+  // 拿不到入口路径时一律拒绝（fail-closed）。
+  //
+  // 此前这里是「打包态放行」，注释理由是"宁可保持可用，也不能把应用锁死"。但它和
+  // ipcSecurity.ts 的入口缓存失败、WindowController 的导航判定 catch 一起，构成了
+  // 同一条链路上的三处 fail-open：只要入口路径解析失败一次，主窗口里的任意 file://
+  // 页面（例如用户下载目录里被诱导打开的 HTML）都能拿到 preload 暴露的完整特权桥。
+  //
+  // 入口路径由 resolveRendererIndexPath 纯字符串拼接得到，正常安装不会失败；真失败了
+  // 说明安装已损坏，此时"IPC 全部不可用"比"任意本地页面可调用"安全得多。相应地，
+  // ipcSecurity.ts 的解析失败会打 error 日志，便于定位安装问题。
+  if (!input.allowedFileUrl) return false
 
   const sender = normalizeFileUrl(input.senderUrl)
   if (sender === normalizeFileUrl(input.allowedFileUrl)) return true
@@ -136,11 +144,27 @@ function isAllowedFileSender(input: SenderAuthInput): boolean {
 export function wrapSecureHandler<E, A extends unknown[], R>(
   handler: (event: E, ...args: A) => R,
   isAuthorized: (event: E) => boolean,
-  failureValue: unknown
+  failureValue: unknown,
+  onError?: (error: unknown) => void
 ): (event: E, ...args: A) => unknown {
   return (event, ...args) => {
     if (!isAuthorized(event)) return failureValue
-    return handler(event, ...args)
+    // 异常必须收敛成 failureValue：通道的失败形态是渲染层分支判断的依据
+    // （例如 lookup-peer-locations 期望 {success:false}），handler 抛错时若原样
+    // 往外扔，渲染层拿到的是 rejected promise，既走不到错误分支也没有任何日志。
+    try {
+      const result = handler(event, ...args)
+      if (result instanceof Promise) {
+        return result.catch((error: unknown) => {
+          onError?.(error)
+          return failureValue
+        })
+      }
+      return result
+    } catch (error) {
+      onError?.(error)
+      return failureValue
+    }
   }
 }
 
@@ -152,10 +176,17 @@ export function wrapSecureHandler<E, A extends unknown[], R>(
  */
 export function wrapSecureListener<E, A extends unknown[]>(
   listener: (event: E, ...args: A) => void,
-  isAuthorized: (event: E) => boolean
+  isAuthorized: (event: E) => boolean,
+  onError?: (error: unknown) => void
 ): (event: E, ...args: A) => void {
   return (event, ...args) => {
     if (!isAuthorized(event)) return
-    listener(event, ...args)
+    // 事件通道无返回值可收敛，但也不能让异常直接冒到 ipcMain：
+    // 主进程只剩 uncaughtException 兜底日志，出一条就丢一条上下文。
+    try {
+      listener(event, ...args)
+    } catch (error) {
+      onError?.(error)
+    }
   }
 }

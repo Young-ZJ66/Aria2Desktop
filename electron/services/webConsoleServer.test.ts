@@ -91,7 +91,8 @@ function makeReq(method: string, url: string, headers: Record<string, string> = 
   Object.assign(stream, {
     method,
     url,
-    headers: { host: '127.0.0.1:6802', ...headers },
+    // 带 body 的请求默认按 JSON 发送；个别用例会显式覆盖 content-type 测试 415
+    headers: { host: '127.0.0.1:6802', ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...headers },
     socket: { remoteAddress: ip }
   })
   if (body !== undefined) stream.end(body)
@@ -567,7 +568,7 @@ describe('WebConsoleServer 会话 Cookie', () => {
     const cookie = cookieFrom(login.out)
 
     const logout = makeRes()
-    await server.handle(makeReq('DELETE', '/api/session', { cookie }), logout.res, [])
+    await server.handle(makeReq('DELETE', '/api/session', { cookie, origin: 'http://127.0.0.1:6802' }), logout.res, [])
     expect(logout.out.status).toBe(200)
     expect(String((logout.out.headers || {})['Set-Cookie'] || '')).toContain('Max-Age=0')
 
@@ -660,7 +661,7 @@ describe('WebConsoleServer 会话 Cookie', () => {
     expect(login.out.status).toBe(200)
     expect(JSON.parse(login.out.body || '{}').scopes).toEqual(['tasks:read'])
     const write = makeRes()
-    await server.handle(makeReq('POST', '/api/tasks', { cookie: cookieFrom(login.out) }, JSON.stringify({ uris: ['https://example.com/a.bin'] })), write.res, [])
+    await server.handle(makeReq('POST', '/api/tasks', { cookie: cookieFrom(login.out), origin: 'http://127.0.0.1:6802' }, JSON.stringify({ uris: ['https://example.com/a.bin'] })), write.res, [])
     expect(write.out.status).toBe(403)
     expect(JSON.parse(write.out.body || '{}').required).toBe('tasks:write')
   })
@@ -695,7 +696,7 @@ describe('会话 Cookie 的 HTTP 往返', () => {
       const anonymous = await fetch(base + '/api/status')
       expect(anonymous.status).toBe(401)
 
-      const logout = await fetch(base + '/api/session', { method: 'DELETE', headers: { cookie } })
+      const logout = await fetch(base + '/api/session', { method: 'DELETE', headers: { cookie, origin: base } })
       expect(logout.status).toBe(200)
 
       const after = await fetch(base + '/api/status', { headers: { cookie } })

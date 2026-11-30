@@ -102,6 +102,15 @@ describe('resolveAuthFromSettings', () => {
     expect(result).toBeNull()
   })
 
+  it('全相同字符的细粒度令牌即使够长也被跳过', () => {
+    const weak = 'a'.repeat(MIN_TOKEN_LENGTH)
+    const result = resolveAuthFromSettings(
+      settings({ tokens: [{ id: 'weak', name: '弱', token: weak, scopes: ['admin'] }] }),
+      weak
+    )
+    expect(result).toBeNull()
+  })
+
   it('细粒度令牌缺 id 时 tokenId 为 null', () => {
     const result = resolveAuthFromSettings(
       settings({ tokens: [{ token: 'no-id-token-0123456', scopes: ['audit:read'] } as never] }),

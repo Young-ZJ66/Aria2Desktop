@@ -51,6 +51,22 @@ export function extensionVersionFor(version) {
 }
 
 /**
+ * 首行是否声明了「本次版本」。
+ *
+ * 为什么不再用 includes(version)：1.5.1 是 1.5.10 的前缀，子串匹配会让写着 v1.5.10 的
+ * 更新日志通过校验，等 release.yml 比对 tag 时才发现日志与版本不是同一版；同理
+ * v1.5.0 会误命中 v1.5.0-beta.1。这里要求字面「# v<version>」，且版本号后面不能再接
+ * 版本号字符（数字 / 字母 / 连字符），即真正的 tag 边界。
+ */
+export function releaseNotesHasVersion(firstLine, version) {
+  const text = String(firstLine || '').trim()
+  const target = String(version || '').trim()
+  if (!text || !target) return false
+  const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp('# v' + escaped + '(?![0-9A-Za-z-])').test(text)
+}
+
+/**
  * 纯函数校验：只吃字符串，不碰文件系统，便于用构造用例钉死每条规则。
  *
  * @param {object} input
@@ -99,7 +115,7 @@ export function checkVersions(input) {
   }
 
   const firstLine = String((input && input.releaseNotesFirstLine) || '').trim()
-  if (!firstLine.includes(version)) {
+  if (!releaseNotesHasVersion(firstLine, version)) {
     failures.push('.github/release-notes.md 首行没有本次版本号 ' + version + '（release.yml 会拒绝创建 Release）: ' + (firstLine || '(空)'))
   }
 

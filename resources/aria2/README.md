@@ -21,8 +21,8 @@ resources/aria2/
 
 | 文件 | 版本 | 来源 | SHA-256 |
 |---|---|---|---|
-| `win32/x64/aria2c.exe` | 1.37.0 | aria2 官方 Release（Windows x64） | `—` |
-| `win32/ia32/aria2c.exe` | 1.37.0 | aria2 官方 Release（Windows x86） | `—` |
+| `win32/x64/aria2c.exe` | 1.37.0 | aria2 官方 Release（Windows x64） | `be2099c214f63a3cb4954b09a0becd6e2e34660b886d4c898d260febfe9d70c2` |
+| `win32/ia32/aria2c.exe` | 1.37.0 | aria2 官方 Release（Windows x86） | `b9cd71b275af11b63c33457b0f43f2f2675937070c563e195f223efd7fa4c74b` |
 | `linux/x64/aria2c` | 1.37.0 | [abcfy2/aria2-static-build](https://github.com/abcfy2/aria2-static-build) release 1.37.0（x86_64 静态构建） | `80e577dc58348b96da46dd12d326bc99794b5021be395a3e890f2d67c8790c22` |
 | `linux/arm64/aria2c` | 1.37.0 | [abcfy2/aria2-static-build](https://github.com/abcfy2/aria2-static-build) release 1.37.0（aarch64 静态构建） | `99a057bd383a28f1d5fab6e8cc5f6f3ed4172f5e65c59548242e965454d654c1` |
 | `darwin/x64/aria2c` | 1.36.0 | Motrix v1.8.19 `extra/darwin/x64/engine/aria2c` | `be98b2260162b4b75c6a271a496c3fc96080e37561719381d9d883fbf7d25455` |
@@ -33,7 +33,8 @@ resources/aria2/
 - **版本说明**：Windows 为 1.37.0（aria2 官方 Release），Linux x64/arm64 为 1.37.0
   （abcfy2/aria2-static-build 的静态构建）。macOS 仍为 1.36.0（上游无预编译，取自 Motrix
   仓库）；如需完全一致，可在 Mac 上按下方步骤编译 1.37.0 替换并重新签名；
-- **完整性**：Linux 两枚文件可用上表 SHA-256 核对，`--version` 输出 `aria2 version 1.37.0`；
+- **完整性**：上表 SHA-256 覆盖全部六枚二进制，均取自仓库当前文件（`sha256sum` 实测）；
+  其中 Linux 两枚可再与上游 release 对比，`--version` 输出 `aria2 version 1.37.0`；
   Motrix 的 darwin 文件 git blob SHA-1 为 `f4a27406…`，与 Motrix 仓库一致；
 - **macOS 签名**：两个 darwin 二进制的 Mach-O 均带 `LC_CODE_SIGNATURE`（至少为 ad-hoc 签名），
   能减少 Gatekeeper 直接拒绝的概率；若自行编译替换，务必重新 `codesign --force --sign -`。

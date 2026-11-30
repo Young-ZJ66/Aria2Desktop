@@ -48,7 +48,9 @@ jobs:
 
       # 不加 --fix：CI 要用"当前代码是否合规"做判定，而不是顺手改掉工作区再报绿
       - name: 代码规范检查
-        run: node scripts/run-with-log.mjs 代码规范检查 npx eslint . --ext .vue,.js,.jsx,.cjs,.mjs,.ts,.tsx,.cts,.mts --ignore-pattern .gitignore
+        # 忽略规则（dist/coverage/deliverables 等生成物）统一由 eslint.config.mjs 的 ignores 负责；
+        # 原来的 --ignore-pattern .gitignore 并不读 .gitignore 文件，只是忽略名叫 .gitignore 的路径，是个空操作。
+        run: node scripts/run-with-log.mjs 代码规范检查 npx eslint . --ext .vue,.js,.jsx,.cjs,.mjs,.ts,.tsx,.cts,.mts
 
       - name: 单元测试
         run: node scripts/run-with-log.mjs 单元测试 npm run test:run
@@ -87,6 +89,53 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: check-logs
+          path: test-results/ci/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # 同一套静态检查与单元测试在 Linux 上再跑一遍。主进程里有大量路径处理（盘符、大小写不敏感比较、
+  # path 分隔符），这些假设在 Windows 上永远不会暴露；而 Linux 是真实发布目标（dist:linux），
+  # release.yml 只在打 tag 时才第一次跑 Linux，等于把整条平台链路押在发版那一刻。
+  # 这里不打包、不跑 e2e：那两项需要 Windows 资源与图形环境，仍由 windows-latest 负责。
+  verify-linux:
+    name: 静态检查与单元测试（Linux）
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v7
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 类型检查（主进程 + 测试代码 + 渲染层）
+        run: node scripts/run-with-log.mjs 类型检查 npm run typecheck
+
+      - name: 代码规范检查
+        run: node scripts/run-with-log.mjs 代码规范检查 npx eslint . --ext .vue,.js,.jsx,.cjs,.mjs,.ts,.tsx,.cts,.mts
+
+      - name: 单元测试与覆盖率
+        run: node scripts/run-with-log.mjs 单元测试与覆盖率 npm run test:coverage
+
+      - name: 覆盖率报告
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-report-linux
+          path: coverage/
+          retention-days: 7
+
+      - name: 保存检查日志
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: check-logs-linux
           path: test-results/ci/
           retention-days: 7
           if-no-files-found: ignore

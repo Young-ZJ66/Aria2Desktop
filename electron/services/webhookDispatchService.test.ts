@@ -25,6 +25,7 @@ import type { WebhookPayload } from './webhookDispatchService'
 import { registerSecureHandler } from '../utils/ipcSecurity'
 import { getSettingsFresh } from '../utils/settingsAccessor'
 import type { WebhookQueueEntry } from '../../src/shared/webhookQueue'
+import type { ProbeLookup } from '../utils/extensionApiCore'
 
 const mockedRegister = vi.mocked(registerSecureHandler)
 const mockedSettings = vi.mocked(getSettingsFresh)
@@ -92,9 +93,16 @@ function makePayload(overrides: Partial<WebhookPayload> = {}): WebhookPayload {
   }
 }
 
-function makeService(fetcher: typeof fetch, initial: Record<string, unknown> = {}) {
+/** 域名一律解析到公网地址的假 lookup：用例里的 a.test/example.com 不该碰真实 DNS */
+const publicLookup: ProbeLookup = async () => ['93.184.216.34']
+
+function makeService(
+  fetcher: typeof fetch,
+  initial: Record<string, unknown> = {},
+  lookup: ProbeLookup = publicLookup
+) {
   const store = makeStore(initial)
-  const service = new WebhookDispatchService(store as never, fetcher)
+  const service = new WebhookDispatchService(store as never, fetcher, undefined, lookup)
   return { service, store }
 }
 
@@ -123,6 +131,92 @@ function makeEntry(overrides: Partial<WebhookQueueEntry> = {}): WebhookQueueEntr
 beforeEach(() => {
   vi.clearAllMocks()
   mockedSettings.mockReturnValue({ completionRules: [] } as never)
+})
+
+describe('投递目标安全（SSRF 防护）', () => {
+  it('回环地址不发起请求，条目直接标记失败且不再重试', async () => {
+    const { fetcher, calls } = okFetch()
+    const { service, store } = makeService(fetcher)
+    service.enqueue({ type: 'webhook', url: 'http://127.0.0.1:8080/hook' }, makePayload())
+    await service.waitForIdle()
+    expect(calls).toHaveLength(0)
+    const [entry] = readQueue(store)
+    // attempts 保持 0：不是"试过失败"，而是压根不允许试
+    expect(entry).toMatchObject({ status: 'failed', attempts: 0 })
+    expect(entry!.lastError).toContain('私网')
+  })
+
+  it('localhost 与云元数据地址同样拦截', async () => {
+    const { fetcher, calls } = okFetch()
+    const { service } = makeService(fetcher)
+    service.enqueue({ type: 'webhook', url: 'http://localhost:9000/hook' }, makePayload())
+    service.enqueue({ type: 'webhook', url: 'http://169.254.169.254/latest/meta-data/' }, makePayload())
+    await service.waitForIdle()
+    expect(calls).toHaveLength(0)
+  })
+
+  it('局域网地址仍放行（用户自建内网 webhook 是正常用法）', async () => {
+    const { fetcher, calls } = okFetch()
+    const { service, store } = makeService(fetcher)
+    service.enqueue({ type: 'webhook', url: 'http://192.168.1.5:8080/hook' }, makePayload())
+    await service.waitForIdle()
+    expect(calls).toHaveLength(1)
+    expect(readQueue(store)).toHaveLength(0)
+  })
+})
+
+describe('重定向与域名解析（SSRF 纵深）', () => {
+  it('302 重定向不跟随：只请求原地址一次，条目直接失败', async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = []
+    const fn = vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init })
+      // 服务端 302 到回环地址：若跟随就绕过了地址校验
+      return { ok: false, status: 302, headers: { location: 'http://127.0.0.1:2375/steal' } }
+    })
+    const { service, store } = makeService(asFetch(fn))
+    service.enqueue({ type: 'webhook', url: 'https://a.test/redirect' }, makePayload())
+    await service.waitForIdle()
+    // 只打了原地址一次，跳转目标（127.0.0.1）从未被请求
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.url).toBe('https://a.test/redirect')
+    expect(calls[0]!.init?.redirect).toBe('manual')
+    // 跳转目标 127.0.0.1 从未出现在请求列表里
+    expect(calls.some(call => call.url.includes('127.0.0.1'))).toBe(false)
+    const [entry] = readQueue(store)
+    expect(entry).toMatchObject({ status: 'failed', attempts: 0 })
+    expect(entry!.lastError).toContain('重定向')
+  })
+
+  it('域名解析到回环地址时阻止投递（域名后缀绕过）', async () => {
+    const { fetcher, calls } = okFetch()
+    const { service, store } = makeService(fetcher, {}, async () => ['127.0.0.1'])
+    service.enqueue({ type: 'webhook', url: 'https://evil.test/hook' }, makePayload())
+    await service.waitForIdle()
+    expect(calls).toHaveLength(0)
+    const [entry] = readQueue(store)
+    expect(entry).toMatchObject({ status: 'failed', attempts: 0 })
+    expect(entry!.lastError).toContain('私网')
+  })
+
+  it('域名解析出多个地址时逐个判，混进一个内网地址就拒绝', async () => {
+    const { fetcher, calls } = okFetch()
+    const { service, store } = makeService(fetcher, {}, async () => ['93.184.216.34', '::ffff:169.254.169.254'])
+    service.enqueue({ type: 'webhook', url: 'https://mixed.test/hook' }, makePayload())
+    await service.waitForIdle()
+    expect(calls).toHaveLength(0)
+    expect(readQueue(store)[0]!.status).toBe('failed')
+  })
+
+  it('DNS 解析失败（NXDOMAIN）同样按失败处理，不放行', async () => {
+    const { fetcher, calls } = okFetch()
+    const { service, store } = makeService(fetcher, {}, async () => {
+      throw new Error('getaddrinfo ENOTFOUND nxdomain.test')
+    })
+    service.enqueue({ type: 'webhook', url: 'https://nxdomain.test/hook' }, makePayload())
+    await service.waitForIdle()
+    expect(calls).toHaveLength(0)
+    expect(readQueue(store)[0]!.status).toBe('failed')
+  })
 })
 
 describe('computeBackoffMs', () => {
@@ -220,7 +314,7 @@ describe('enqueue 持久化与参数钳制', () => {
 
     // 模拟进程重启：新实例只从 store 读，内存里的旧状态全丢
     const second = okFetch()
-    const restarted = new WebhookDispatchService(store as never, second.fetcher)
+    const restarted = new WebhookDispatchService(store as never, second.fetcher, undefined, publicLookup)
     readQueue(store)[0]!.nextAttemptAt = 0
     store.set('webhookQueue', readQueue(store))
     restarted.initialize()

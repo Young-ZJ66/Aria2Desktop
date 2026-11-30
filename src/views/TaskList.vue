@@ -210,6 +210,7 @@ import { useUiStore } from '@/stores/uiStore'
 import { useStreamTaskStore } from '@/stores/streamTaskStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useTaskSelection } from '@/composables/useTaskSelection'
+import { useTaskRowOperations } from '@/composables/useTaskRowOperations'
 import { ensureMinimumDuration } from '@/composables/useMinimumLoading'
 import { taskTimeService } from '@/services/taskTimeService'
 import { taskPersistenceService } from '@/services/taskPersistenceService'
@@ -303,8 +304,19 @@ const retryingFailed = ref(false)
 // 最近一次批量操作的结果（D-39/D-51）：成功/失败/跳过 + 失败详情，由统一面板渲染
 const batchResult = ref<BatchOutcome | null>(null)
 
-// 操作锁定状态
+// 操作锁定状态（同一行的操作未结束前不重复提交；按钮 disabled 也读这个集合）
 const operatingTasks = ref<Set<string>>(new Set())
+
+// 行内操作（暂停/继续/重试/队列移动）：骨架统一在 composable 里，这里只拿回函数
+const {
+  moveTaskInQueue,
+  pauseTask,
+  unpauseTask,
+  retryTask,
+  pauseStreamTask,
+  resumeStreamTask,
+  retryStreamTask
+} = useTaskRowOperations(operatingTasks)
 
 // 使用独立的选择状态管理
 const {
@@ -866,76 +878,8 @@ function rowProps(row: Aria2Task) {
 
 // ── 单任务操作 ──
 
-/**
- * 队列上移/下移/置顶。
- * 旧实现 fire-and-forget：RPC 失败（任务已开始下载、不在队列中）时界面毫无反馈，
- * 用户只会觉得按钮没反应；这里统一捕获并提示，成功后刷新队列。
- */
-async function moveTaskInQueue(gid: string, direction: 'up' | 'down' | 'top') {
-  if (operatingTasks.value.has(gid)) return
-  operatingTasks.value.add(gid)
-  try {
-    await taskStore.moveInQueue(gid, direction)
-  } catch (error: unknown) {
-    console.error('调整队列位置失败:', error)
-    message.error(t('task.queueMoveFailed', { error: getUserFriendlyError(error) }))
-    await taskStore.loadAllTasks()
-  } finally {
-    operatingTasks.value.delete(gid)
-  }
-}
-
-async function pauseTask(gid: string) {
-  if (operatingTasks.value.has(gid)) return
-
-  operatingTasks.value.add(gid)
-
-  try {
-    await taskStore.pauseTask(gid, true)
-    message.success(t('task.taskPaused'))
-  } catch (error: unknown) {
-    console.error('暂停任务失败:', error)
-    message.error(t('task.pauseFailed', { error: getUserFriendlyError(error) }))
-    await taskStore.loadAllTasks()
-  } finally {
-    operatingTasks.value.delete(gid)
-  }
-}
-
-async function unpauseTask(gid: string) {
-  if (operatingTasks.value.has(gid)) return
-
-  operatingTasks.value.add(gid)
-
-  try {
-    await taskStore.unpauseTask(gid)
-    message.success(t('task.taskStarted'))
-  } catch (error: unknown) {
-    console.error('开始任务失败:', error)
-    message.error(t('task.startFailed', { error: getUserFriendlyError(error) }))
-    await taskStore.loadAllTasks()
-  } finally {
-    operatingTasks.value.delete(gid)
-  }
-}
-
-async function retryTask(gid: string) {
-  if (operatingTasks.value.has(gid)) return
-
-  operatingTasks.value.add(gid)
-
-  try {
-    await taskStore.retryErrorTask(gid)
-    message.success(t('task.taskRetried'))
-    await taskStore.loadAllTasks()
-  } catch (error: unknown) {
-    console.error('重试任务失败:', error)
-    message.error(t('task.retryFailed', { error: getUserFriendlyError(error) }))
-    await taskStore.loadAllTasks()
-  } finally {
-    operatingTasks.value.delete(gid)
-  }
-}
+// 队列移动与暂停/继续/重试的实现见 composables/useTaskRowOperations：
+// 两类任务（aria2 / 流媒体）共用同一套防重入、提示与回刷骨架。
 
 /**
  * 重试全部失败任务（D-24）。
@@ -995,53 +939,7 @@ async function retryAllFailed() {
  * 流媒体任务（yt-dlp）：暂停 / 继续 / 重试 / 从列表移除。
  * 这些操作不经过 aria2，直接调用 streamTaskStore。
  */
-async function pauseStreamTask(gid: string) {
-  if (operatingTasks.value.has(gid)) return
-  operatingTasks.value.add(gid)
-  try {
-    const paused = await streamTaskStore.pauseTask(gid)
-    if (paused) message.success(t('task.taskPaused'))
-    else message.error(t('task.pauseFailed', { error: t('common.unknown') }))
-  } catch (error: unknown) {
-    console.error('暂停流媒体下载失败:', error)
-    message.error(t('task.pauseFailed', { error: getUserFriendlyError(error) }))
-  } finally {
-    operatingTasks.value.delete(gid)
-  }
-}
-
-async function resumeStreamTask(gid: string) {
-  if (operatingTasks.value.has(gid)) return
-  operatingTasks.value.add(gid)
-  try {
-    const resumed = await streamTaskStore.resumeTask(gid)
-    if (resumed) message.success(t('task.taskStarted'))
-    else message.error(t('task.startFailed', { error: t('common.unknown') }))
-  } catch (error: unknown) {
-    console.error('继续流媒体下载失败:', error)
-    message.error(t('task.startFailed', { error: getUserFriendlyError(error) }))
-  } finally {
-    operatingTasks.value.delete(gid)
-  }
-}
-
-async function retryStreamTask(gid: string) {
-  if (operatingTasks.value.has(gid)) return
-  operatingTasks.value.add(gid)
-  try {
-    const result = await streamTaskStore.retryTask(gid)
-    if (result.success) {
-      message.success(t('task.taskRetried'))
-    } else {
-      message.error(t('task.retryFailed', { error: getUserFriendlyError(result.error) }))
-    }
-  } catch (error: unknown) {
-    console.error('重试流媒体下载失败:', error)
-    message.error(t('task.retryFailed', { error: getUserFriendlyError(error) }))
-  } finally {
-    operatingTasks.value.delete(gid)
-  }
-}
+// 流媒体任务的暂停/继续/重试同样走 composable（store 的布尔返回值在那里翻译成提示）。
 
 async function removeStreamTask(gid: string) {
   const streamTask = streamTaskStore.findByGid(gid)

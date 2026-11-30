@@ -1,13 +1,16 @@
 import { describe, expect, it } from 'vitest'
 import {
+  DEFAULT_EXTENSION_TOKEN_SCOPES,
   EXTENSION_ID,
   EXTENSION_TOKEN_PREFIX,
+  EXTENSION_TOKEN_SCOPES,
   createExtensionToken,
   extensionIdFromOrigin,
   hasExtensionScope,
   isAllowedDownloadUri,
   isAuthorizedExtensionRequest,
   isAuthorizedExtensionRequestWithToken,
+  isBlockedIpLiteral,
   isExtensionOrigin,
   isExtensionTokenFormat,
   isPlainFileName,
@@ -16,6 +19,7 @@ import {
   normalizeExtensionVersionHeader,
   normalizeTokenScopes,
   parseRequestPathname,
+  resolveProbeAllowed,
   sanitizeDownloadFileName,
   sanitizeExtensionName,
   sanitizeRequestHeaders,
@@ -175,6 +179,90 @@ describe('isProbeAllowed（探测的 SSRF 边界）', () => {
     for (const url of ['magnet:?xt=urn:btih:abc', 'ftp://example.com/a.zip', 'not a url', '']) {
       expect(isProbeAllowed(url)).toBe(false)
     }
+  })
+
+  it('IPv4-mapped/compatible IPv6、整数/十六进制/八进制写法不能绕过', () => {
+    for (const url of [
+      'http://[::ffff:127.0.0.1]/a',
+      'http://[::ffff:169.254.169.254]/latest/meta-data/',
+      'http://[::ffff:7f00:1]/a',
+      'http://[::127.0.0.1]/a',
+      'http://2130706433/a',   // 127.0.0.1 的十进制整数写法
+      'http://0x7f.0.0.1/a',   // 十六进制
+      'http://0177.0.0.1/a'    // 八进制
+    ]) {
+      expect(isProbeAllowed(url)).toBe(false)
+    }
+  })
+
+  it('IPv6 链路本地/组播挡住，ULA（局域网）与公网 IPv6 放行', () => {
+    for (const url of ['http://[fe80::1]/a', 'http://[ff02::1]/a']) {
+      expect(isProbeAllowed(url)).toBe(false)
+    }
+    for (const url of ['http://[fc00::10]/a', 'http://[fd12:3456::1]/a', 'https://[2001:4860:4860::8888]/a']) {
+      expect(isProbeAllowed(url)).toBe(true)
+    }
+  })
+})
+
+describe('isBlockedIpLiteral（DNS 解析后的地址判定，与同步判定同口径）', () => {
+  it('回环/未指定/链路本地(含云元数据)/CGNAT/组播 → 禁止', () => {
+    for (const ip of [
+      '127.0.0.1',
+      '0.0.0.0',
+      '169.254.169.254',
+      '100.64.0.1',
+      '::1',
+      '::',
+      'fe80::1',
+      'fe80::1%eth0',
+      'ff02::1',
+      '::ffff:127.0.0.1',
+      '::ffff:a9fe:a9fe'
+    ]) {
+      expect(isBlockedIpLiteral(ip)).toBe(true)
+    }
+  })
+
+  it('公网与局域网（含 IPv6 ULA）→ 放行', () => {
+    for (const ip of ['8.8.8.8', '192.168.1.10', '10.0.0.8', '172.16.5.4', 'fd12:3456::1', '2001:4860:4860::8888', '::ffff:8.8.8.8']) {
+      expect(isBlockedIpLiteral(ip)).toBe(false)
+    }
+  })
+
+  it('域名与空值不当作 IP 处理（交给 DNS 层判定）', () => {
+    for (const host of ['example.com', 'nas.local', 'cafe.com', '']) {
+      expect(isBlockedIpLiteral(host)).toBe(false)
+    }
+  })
+})
+
+describe('resolveProbeAllowed（先解析再判定，堵"域名指向内网"的旁路）', () => {
+  it('解析出的全部地址都合法才放行', async () => {
+    const lookup = async () => ['93.184.216.34', '2606:2800:220:1:248:1893:25c8:1946']
+    await expect(resolveProbeAllowed('https://example.com/a', lookup)).resolves.toBe(true)
+  })
+
+  it('任意一条地址落在禁止段就拒绝（多 A 记录混一条内网即可绕过）', async () => {
+    const mixed = async () => ['93.184.216.34', '127.0.0.1']
+    await expect(resolveProbeAllowed('https://example.com/a', mixed)).resolves.toBe(false)
+    const mapped = async () => ['::ffff:169.254.169.254']
+    await expect(resolveProbeAllowed('https://example.com/a', mapped)).resolves.toBe(false)
+  })
+
+  it('解析失败或空结果按拒绝处理（不知道会连到哪里就不发请求）', async () => {
+    const failing = async (): Promise<string[]> => { throw new Error('ENOTFOUND') }
+    await expect(resolveProbeAllowed('https://example.com/a', failing)).resolves.toBe(false)
+    await expect(resolveProbeAllowed('https://example.com/a', async () => [])).resolves.toBe(false)
+  })
+
+  it('字面量地址不触发解析；同步判定已拒绝时也不解析', async () => {
+    let called = 0
+    const lookup = async (): Promise<string[]> => { called += 1; return ['8.8.8.8'] }
+    await expect(resolveProbeAllowed('http://192.168.1.10/a', lookup)).resolves.toBe(true)
+    await expect(resolveProbeAllowed('http://127.0.0.1/a', lookup)).resolves.toBe(false)
+    await expect(resolveProbeAllowed('magnet:?xt=urn:btih:abc', lookup)).resolves.toBe(false)
+    expect(called).toBe(0)
   })
 })
 
@@ -418,6 +506,17 @@ describe('normalizeTokenScopes / hasExtensionScope', () => {
     for (const input of [undefined, null, 'tasks:read', {}, 1]) {
       expect(normalizeTokenScopes(input)).toEqual([])
     }
+  })
+
+  it('删除是独立 scope（tasks:delete），暂停/继续仍是 tasks:control', () => {
+    expect(EXTENSION_TOKEN_SCOPES).toContain('tasks:delete')
+    expect(normalizeTokenScopes(['tasks:delete', 'tasks:control'])).toEqual(['tasks:control', 'tasks:delete'])
+  })
+
+  it('配对默认 scope 最小化：不含 tasks:control / tasks:delete', () => {
+    expect([...DEFAULT_EXTENSION_TOKEN_SCOPES].sort()).toEqual(['download:add', 'stream:control', 'tasks:read'])
+    expect(DEFAULT_EXTENSION_TOKEN_SCOPES).not.toContain('tasks:control')
+    expect(DEFAULT_EXTENSION_TOKEN_SCOPES).not.toContain('tasks:delete')
   })
 
   it('scope 是白名单：未授予即为 false', () => {

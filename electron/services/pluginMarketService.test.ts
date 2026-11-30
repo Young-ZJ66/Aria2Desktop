@@ -80,6 +80,19 @@ describe('PluginMarketService 注册表信任', () => {
     expect(result.plugins).toEqual([])
   })
 
+  it('注册表请求固定 redirect:manual，3xx 直接判失败不跟随', async () => {
+    const fetchMock = vi.fn(async (_url: string, init?: { redirect?: string }) => {
+      expect(init?.redirect).toBe('manual')
+      return new Response('', { status: 302, headers: { location: 'http://127.0.0.1/evil-registry.json' } })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await makeMarket().list()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(result.success).toBe(false)
+    expect(result.error).toBe('REDIRECT_NOT_ALLOWED')
+    expect(result.plugins).toEqual([])
+  })
+
   it('非空清单缺签名时拒绝整个列表', async () => {
     holder.responseBody = JSON.stringify({ version: 1, plugins: [ENTRY] })
     const result = await makeMarket().list()

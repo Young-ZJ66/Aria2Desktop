@@ -6,6 +6,8 @@ import { appState } from '../utils/appState'
 import { getSettings } from '../utils/settingsAccessor'
 import { registerSecureListener } from '../utils/ipcSecurity'
 import { DEV_ALLOWED_ORIGINS, normalizeFileUrl } from '../utils/ipcSecurityCore'
+import { isAllowedExternalUrl } from '../utils/externalUrlCore'
+import { CSP_POLICY } from '../utils/cspPolicy'
 import { resolveAppIconPath, resolveRendererIndexPath } from '../utils/resolvePaths'
 import { createLogger } from '../utils/logger'
 import { isPlausibleBounds, pickStoredBounds } from '../utils/windowBoundsCore'
@@ -16,8 +18,24 @@ import type { StoreData, WindowState } from '../types/store'
 // 本文件日志文案自带 [WindowController] 前缀（历史风格），故 scope 传空避免前缀重复
 const logger = createLogger('')
 
-/** 允许通过 shell.openExternal 打开的外部 URL 协议白名单 */
-const ALLOWED_EXTERNAL_PROTOCOLS = new Set(['http:', 'https:', 'mailto:'])
+/**
+ * `window.open` 里唯一单独放行的协议。
+ *
+ * 站点类 URL 走 externalUrlCore 的站点白名单（与 IPC 的 open-external-url 同一口径）；
+ * mailto 不指向网站，白名单对它没有意义，单独放行。
+ */
+const MAILTO_PROTOCOL = 'mailto:'
+
+/** 渲染进程连续崩溃超过此次数就停止自动重载，转为让用户决定重启还是关闭 */
+const MAX_RENDERER_CRASH_RELOADS = 3
+/**
+ * 崩溃计数在页面稳定运行多久后归零。
+ *
+ * 不归零的后果：一个跑了一整天、期间偶发崩过 3 次的应用，第 4 次偶发崩溃会直接弹
+ * "请重启应用"的对话框，用户会以为程序坏了。60 秒足够把"崩溃循环"（每次重载后
+ * 立刻再崩，计时器永远走不完）与"偶发"区分开。
+ */
+const CRASH_COUNT_RESET_MS = 60_000
 
 /** 等待内容就绪的最大重试次数与间隔（100 次 × 100ms = 10 秒上限） */
 const MAX_SHOW_RETRIES = 100
@@ -26,7 +44,14 @@ const SHOW_RETRY_INTERVAL = 100
 export class WindowController {
   private mainWindow: BrowserWindow | null = null
   private store: Store<StoreData>
-  private isContentReady = false // 页面内容是否已加载完成
+  /**
+   * 「首帧已渲染」（ready-to-show）。与 IPC 就绪分开记录：
+   * ready-to-show 只说明 HTML 画出来了，渲染层的 IPC 监听（app-ready）可能还没注册，
+   * 此时按「渲染层就绪」给它发消息会静默丢失（例：engine-restart-required 补投失效）。
+   */
+  private isPageLoaded = false
+  /** 渲染层已发来 app-ready：preload 与渲染层的 IPC 监听均已注册完毕，可以安全投递消息 */
+  private isIpcReady = false
   /**
    * "关窗即退出"路径是否已开始刷盘（见 close 处理器）。
    * 用途：第一次 close 先拦下来刷盘、刷完再真正销毁；期间用户再点关闭不会叠加第二次刷盘。
@@ -45,6 +70,20 @@ export class WindowController {
    * 用"就绪信号"而不是固定延时：冷启动耗时不确定，赌时间必然偶尔丢链接。
    */
   private onRendererReady: (() => void) | null = null
+  /**
+   * 托盘是否真实存在（由 main.ts 在 TrayController 创建后注入）。
+   * 关窗拦截必须问它，而不是只信设置里的 minimizeToTray：托盘可能创建失败。
+   */
+  private isTrayActive: () => boolean = () => false
+  /** 渲染进程崩溃计数（窗口重建时归零；稳定运行 CRASH_COUNT_RESET_MS 后归零） */
+  private rendererCrashCount = 0
+  /** 崩溃计数的归零计时器（见 did-finish-load 处理） */
+  private crashCountResetTimer: NodeJS.Timeout | null = null
+
+  /** 注入托盘存活探测（main.ts 只注入一次；传 null 表示没有托盘能力） */
+  public setTrayActiveProvider(provider: (() => boolean) | null): void {
+    this.isTrayActive = provider ?? (() => false)
+  }
 
   /** 注册渲染层就绪回调（覆盖式：main.ts 只注册一次） */
   public setOnRendererReady(callback: (() => void) | null): void {
@@ -53,7 +92,9 @@ export class WindowController {
 
   /** 当前窗口的渲染层是否已完成 app-ready（窗口重建后为 false） */
   public isRendererContentReady(): boolean {
-    return this.isContentReady
+    // 只认 app-ready：调用方（main.ts 的协议链接补投、engine-restart-required）
+    // 都是在给渲染层投递 IPC 消息，ready-to-show 不足以证明监听已注册
+    return this.isIpcReady
   }
 
   /**
@@ -68,7 +109,7 @@ export class WindowController {
    */
   public async flushRendererData(): Promise<void> {
     const win = this.mainWindow
-    if (!this.isContentReady || !win || win.isDestroyed()) return
+    if (!this.isIpcReady || !win || win.isDestroyed()) return
     try {
       await Promise.race([
         win.webContents.executeJavaScript(
@@ -93,7 +134,7 @@ export class WindowController {
     // 经工厂注册：来源校验（必须为主窗口）由工厂保证，防止其他 webContents 伪造就绪信号
     registerSecureListener('app-ready', () => {
       logger.debug('[WindowController] Received app-ready from renderer')
-      this.isContentReady = true
+      this.isIpcReady = true
       // 渲染层的 IPC 监听此刻已注册完毕，可以安全投递启动期缓存的协议链接
       this.onRendererReady?.()
     }, { getMainWindow: this.windowRef })
@@ -121,10 +162,9 @@ export class WindowController {
         callback({
           responseHeaders: {
             ...details.responseHeaders,
-            // connect-src 放行 Vite HMR 的 websocket；生产加载 file:// 页面时本头不生效
-            'Content-Security-Policy': [
-              "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws://localhost:* http://localhost:*"
-            ]
+            // 与 index.html 的 meta 共用同一份策略（见 utils/cspPolicy.ts 的说明）；
+            // 生产加载 file:// 页面时本头不生效，只能靠 meta，因此两处必须完全一致
+            'Content-Security-Policy': [CSP_POLICY]
           }
         })
       })
@@ -154,20 +194,32 @@ export class WindowController {
       if (!targetUrl.startsWith('file://')) return false
       const entry = pathToFileURL(resolveRendererIndexPath()).toString()
       return normalizeFileUrl(targetUrl) === normalizeFileUrl(entry)
-    } catch {
-      // 入口路径解析失败时不阻断：宁可少一层加固，也不能让应用变成完全无法导航
-      return true
+    } catch (error) {
+      // 入口路径解析失败时 fail-closed：与 ipcSecurity 的来源判定同一口径。
+      // 此前这里返回 true（"宁可少一层加固"），但导航放行意味着主窗口可以跳到
+      // 任意 file:// 页面，而那个页面会继承 preload 暴露的完整特权桥。
+      // 入口路径是纯字符串拼接，正常安装不会失败；真失败需按这条日志排查安装问题。
+      logger.error('[WindowController] 导航判定无法解析入口路径，按 fail-closed 阻断:', error)
+      return false
     }
   }
 
   public createWindow(): BrowserWindow {
     logger.info('[WindowController] Creating main window...')
 
-    // 重置内容就绪标记与等待重试链（窗口重建场景，避免沿用旧值/旧定时器）
-    this.isContentReady = false
+    // 重置页面/IPC 就绪标记与等待重试链（窗口重建场景，避免沿用旧值/旧定时器）
+    this.isPageLoaded = false
+    this.isIpcReady = false
     if (this.pendingShowTimer) {
       clearTimeout(this.pendingShowTimer)
       this.pendingShowTimer = null
+    }
+    // 崩溃计数属于"这个窗口"：重建窗口应当是全新的计数，否则旧窗口的崩溃记录
+    // 会把新窗口的第 1 次偶发崩溃直接推到对话框
+    this.rendererCrashCount = 0
+    if (this.crashCountResetTimer) {
+      clearTimeout(this.crashCountResetTimer)
+      this.crashCountResetTimer = null
     }
 
     // 完全移除应用菜单栏
@@ -221,7 +273,8 @@ export class WindowController {
 
     // 创建主窗口：新窗口必须先重置就绪/刷盘状态，否则重建窗口会继承旧窗口的标记
     this.closeFlushStarted = false
-    this.isContentReady = false
+    this.isPageLoaded = false
+    this.isIpcReady = false
     this.mainWindow = new BrowserWindow(windowOptions)
 
     // 恢复最大化/全屏状态
@@ -269,17 +322,38 @@ export class WindowController {
       const isDarkTheme = settings.theme === 'dark'
       this.setWindowTheme(isDarkTheme)
 
-      // 标记内容已准备好（HTML 已加载）
-      this.isContentReady = true
+      // 只标记「首帧已渲染」；IPC 就绪要等渲染层的 app-ready，
+      // 否则会向尚未注册监听的页面投递消息
+      this.isPageLoaded = true
+    })
+
+    /**
+     * 页面稳定运行一段时间后把崩溃计数归零。
+     *
+     * 计时器只在 did-finish-load 时启动：崩溃循环里每次重载都会重新计时，
+     * 计时器永远走不完，计数只增不减，三个回合后落到人工对话框——正是要的行为。
+     */
+    this.mainWindow.webContents.on('did-finish-load', () => {
+      if (this.crashCountResetTimer) clearTimeout(this.crashCountResetTimer)
+      this.crashCountResetTimer = setTimeout(() => {
+        this.crashCountResetTimer = null
+        this.rendererCrashCount = 0
+      }, CRASH_COUNT_RESET_MS)
     })
 
     // 拦截关闭事件 - 如果启用了托盘，隐藏而不是关闭
     this.mainWindow.on('close', (event) => {
       const settings = getSettings()
       const minimizeToTray = settings.minimizeToTray !== false
+      // 设置里开了"最小化到托盘"不代表托盘真的创建成功（图标缺失、系统限制）。
+      // 若此时仍拦下关闭把窗口藏起来，用户会同时失去托盘图标与任务栏入口：
+      // 进程还在跑，却再也没有界面能回来，只能去任务管理器结束它。
+      if (minimizeToTray && !this.isTrayActive() && !appState.isQuitting()) {
+        logger.warn('[WindowController] 已启用最小化到托盘但托盘不可用：放行关闭，不隐藏窗口')
+      }
 
-      // 如果启用了托盘且不是真正退出应用
-      if (minimizeToTray && !appState.isQuitting()) {
+      // 如果启用了托盘（且托盘确实存在）且不是真正退出应用
+      if (minimizeToTray && this.isTrayActive() && !appState.isQuitting()) {
         event.preventDefault()
         this.hide()
         logger.info('[WindowController] Window hidden to tray')
@@ -319,13 +393,13 @@ export class WindowController {
       }
     })
 
-    // 渲染进程崩溃：记录并自动重载（最多 3 次），避免用户只看到一个白屏窗口。
-    let rendererCrashCount = 0
+    // 渲染进程崩溃：记录并自动重载（最多 MAX_RENDERER_CRASH_RELOADS 次），避免用户只看到一个白屏窗口。
+    // 计数是实例字段：重建窗口归零，页面稳定运行后由 did-finish-load 的计时器归零。
     this.mainWindow.webContents.on('render-process-gone', (_event, details) => {
       logger.error('[WindowController] Renderer process gone:', details.reason, details.exitCode)
       if (appState.isQuitting() || !this.mainWindow || this.mainWindow.isDestroyed()) return
-      rendererCrashCount++
-      if (rendererCrashCount <= 3) {
+      this.rendererCrashCount++
+      if (this.rendererCrashCount <= MAX_RENDERER_CRASH_RELOADS) {
         setTimeout(() => {
           if (this.mainWindow && !this.mainWindow.isDestroyed()) this.mainWindow.reload()
         }, 1000)
@@ -353,13 +427,15 @@ export class WindowController {
     })
 
     this.mainWindow.webContents.setWindowOpenHandler((details) => {
-      // 仅放行安全的协议，防止 file://、自定义协议等触发系统级处理程序
+      // 只判协议等于给渲染层一个"打开任意站点"的能力，而渲染层里会出现取自远端的
+      // 字符串（更新日志、插件注入的界面等）。因此与 IPC 的 open-external-url 通道
+      // 共用同一份站点白名单；mailto 不指向网站，单独放行。
       try {
-        const protocol = new URL(details.url).protocol
-        if (ALLOWED_EXTERNAL_PROTOCOLS.has(protocol)) {
+        const { protocol } = new URL(details.url)
+        if (protocol === MAILTO_PROTOCOL || isAllowedExternalUrl(details.url)) {
           shell.openExternal(details.url)
         } else {
-          logger.warn('[WindowController] Blocked openExternal for unsafe protocol:', protocol)
+          logger.warn('[WindowController] Blocked openExternal for untrusted URL:', details.url)
         }
       } catch {
         logger.warn('[WindowController] Blocked openExternal for invalid URL:', details.url)
@@ -470,6 +546,10 @@ export class WindowController {
         clearTimeout(this.pendingShowTimer)
         this.pendingShowTimer = null
       }
+      if (this.crashCountResetTimer) {
+        clearTimeout(this.crashCountResetTimer)
+        this.crashCountResetTimer = null
+      }
       // 必须置空：否则 getMainWindow() 会一直返回已销毁的窗口，
       // macOS 的 activate 永远走 show() 分支而无法重建窗口
       this.mainWindow = null
@@ -522,8 +602,8 @@ export class WindowController {
     if (this.mainWindow && !this.mainWindow.isDestroyed()) {
       // 已有等待内容就绪的重试链在跑，避免重复调用叠加多个 setTimeout 链
       if (this.pendingShowTimer) return
-      // 等待内容加载完成后再显示
-      if (this.isContentReady) {
+      // 等待内容加载完成（首帧）后再显示
+      if (this.isPageLoaded) {
         // 每次显示窗口都会走到这里（托盘恢复/Alt+Tab 等），降级为 debug 避免刷屏
         logger.debug('[WindowController] Showing window (content ready)')
         this.revealWindow()
@@ -535,8 +615,8 @@ export class WindowController {
           this.pendingShowTimer = null
           // 窗口已销毁时终止重试
           if (!this.mainWindow || this.mainWindow.isDestroyed()) return
-          if (this.isContentReady || attempts >= MAX_SHOW_RETRIES) {
-            if (!this.isContentReady) {
+          if (this.isPageLoaded || attempts >= MAX_SHOW_RETRIES) {
+            if (!this.isPageLoaded) {
               logger.warn('[WindowController] Timed out waiting for content, forcing show')
             }
             this.revealWindow()

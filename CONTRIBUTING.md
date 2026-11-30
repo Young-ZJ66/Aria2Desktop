@@ -21,8 +21,10 @@ npm run typecheck         # 主进程 + 测试代码 + 渲染层（含 .vue）
 npm run typecheck:vue     # 只检查渲染层（vue-tsc）
 npm run test              # vitest 监听模式
 npm run test:run          # vitest 单次运行（CI 用这个）
+npm run test:coverage     # vitest + v8 覆盖率（阈值：语句 99.5 / 分支 97 / 函数 99.5 / 行 99.5）
 npm run test:e2e          # 端到端：真启动应用，跑下载/解压/设置/扩展
-npm run lint              # eslint（带 --fix）
+npm run lint              # eslint（不自动修复）
+npm run lint:fix          # eslint --fix（会改写工作区文件）
 
 # 扩展
 npm run check:extension       # 静态校验：语言包结构、manifest 引用、i18n、端口一致性

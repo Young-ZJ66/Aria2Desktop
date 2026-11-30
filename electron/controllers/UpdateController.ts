@@ -17,6 +17,8 @@ import { downloadDelta, saveDeltaCache, discardDeltaCache } from '../services/de
 import { createLogger } from '../utils/logger'
 import { isPackagedApp } from '../utils/appEnv'
 import { mainError } from '../utils/mainErrorCopy'
+// 安装包路径边界：downloadedPath 可从 update-state.json 读回，不能无条件信任
+import { isPathInside } from '../utils/pathContainment'
 import { runtimeMainLocale } from '../utils/mainLocaleRuntime'
 
 // 本文件日志文案自带 [UpdateController] 前缀（历史风格），故 scope 传空避免前缀重复
@@ -109,6 +111,13 @@ export class UpdateController {
       if (!fs.existsSync(state.downloadedPath)) {
         // 临时目录可能被系统清理：状态文件一并清掉，避免每次启动都提示一个不存在的安装包
         logger.info('[UpdateController] 待安装安装包已不存在，清理过期更新状态:', state.downloadedPath)
+        try { fs.unlinkSync(statePath) } catch { /* 清理失败不影响启动 */ }
+        return
+      }
+      // 路径可能被外部改写：只接受系统临时目录内的安装包（与下载落点 app.getPath('temp') 一致），
+      // 否则状态文件就变成「任意可执行文件的启动入口」
+      if (!this.isInstallerPathAllowed(state.downloadedPath)) {
+        logger.warn('[UpdateController] 忽略不在临时目录内的更新包路径，清理过期状态')
         try { fs.unlinkSync(statePath) } catch { /* 清理失败不影响启动 */ }
         return
       }
@@ -249,9 +258,30 @@ export class UpdateController {
     }
   }
 
+  /**
+   * 待安装包是否位于允许的目录（系统临时目录）。
+   *
+   * 下载落点固定是 app.getPath('temp')（见 downloadInstaller），这里不放大到「任意存在路径」，
+   * 因为 restartAndInstall 会把该路径交给 shell.openPath 直接执行。
+   */
+  private isInstallerPathAllowed(candidate: string): boolean {
+    if (!candidate) return false
+    try {
+      return isPathInside(path.resolve(candidate), path.resolve(app.getPath('temp')))
+    } catch {
+      // app 尚未就绪等异常：按拒绝处理（fail-closed）
+      return false
+    }
+  }
+
   /** 重启更新：按平台启动安装程序/替换 AppImage，并退出应用 */
   async restartAndInstall(): Promise<{ success: boolean; error?: string }> {
     this.ensurePersistedUpdateState()
+    // 纵深防御：即便 ensurePersistedUpdateState 被绕过，执行前再校验一次路径边界
+    if (this.downloadedPath && !this.isInstallerPathAllowed(this.downloadedPath)) {
+      logger.warn('[UpdateController] 拒绝启动临时目录之外的安装包:', this.downloadedPath)
+      return { success: false, error: 'Installer path rejected' }
+    }
     if (!this.downloadedPath || !fs.existsSync(this.downloadedPath)) {
       return { success: false, error: 'Installer not downloaded' }
     }

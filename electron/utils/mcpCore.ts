@@ -170,7 +170,8 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'pause_all',
-    annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: true },
+    // 影响整个队列（含正在下载的任务），属于破坏性操作：客户端应据此弹确认
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     description: 'Pause all active download tasks. Requires confirm=true because it affects every task.',
     inputSchema: {
       type: 'object',

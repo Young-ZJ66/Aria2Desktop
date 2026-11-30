@@ -32,6 +32,7 @@ import {
 import type { WebhookPayload } from './webhookDispatchService'
 import { registerSecureHandler } from '../utils/ipcSecurity'
 import type { WebhookQueueEntry } from '../../src/shared/webhookQueue'
+import type { ProbeLookup } from '../utils/extensionApiCore'
 
 const mockedRegister = vi.mocked(registerSecureHandler)
 
@@ -115,9 +116,16 @@ function makeEntry(overrides: Partial<WebhookQueueEntry> = {}): WebhookQueueEntr
   }
 }
 
-function makeService(fetcher: typeof fetch, initial: Record<string, unknown> = {}) {
+/** 域名一律解析到公网地址的假 lookup：避免单测真的去查 a.test 的 DNS */
+const publicLookup: ProbeLookup = async () => ['93.184.216.34']
+
+function makeService(
+  fetcher: typeof fetch,
+  initial: Record<string, unknown> = {},
+  lookup: ProbeLookup = publicLookup
+) {
   const store = makeStore(initial)
-  const service = new WebhookDispatchService(store as never, fetcher)
+  const service = new WebhookDispatchService(store as never, fetcher, undefined, lookup)
   return { service, store }
 }
 
@@ -304,17 +312,19 @@ describe('签名密钥的反查', () => {
     service.shutdown()
   })
 
-  it('读设置抛错时按无签名投递并记告警', async () => {
+  it('读设置抛错时阻止投递并记告警（不再静默降级成无签名）', async () => {
     state.settingsThrows = true
     const { fetcher, calls } = okFetch()
-    const { service } = makeService(fetcher, {
+    const { service, store } = makeService(fetcher, {
       webhookQueue: [makeEntry({ id: 'resume-2', url: 'https://a.test/plain', nextAttemptAt: 0 })]
     })
     service.initialize()
     await service.waitForIdle()
-    const headers = calls[0]!.init!.headers as Record<string, string>
-    expect(headers['X-Aria2-Signature']).toBeUndefined()
-    expect(headers['Content-Type']).toBe('application/json')
+    // 反查不到密钥就不发：以前会按无签名投递，等于把带签名的通知降级成可伪造的明文请求
+    expect(calls).toHaveLength(0)
+    const [entry] = readQueue(store)
+    expect(entry).toMatchObject({ status: 'failed' })
+    expect(entry!.lastError).toContain('签名')
     service.shutdown()
   })
 

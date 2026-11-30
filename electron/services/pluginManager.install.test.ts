@@ -332,3 +332,69 @@ describe('升级原子性（D-02）', () => {
     expect(manager.getPlugins().find(plugin => plugin.manifest.id === 'market-demo')?.enabled).toBe(false)
   })
 })
+
+describe('升级权限扩张（中3）', () => {
+  it('升级新增权限时强制停用并返回 PERMISSIONS_EXPANDED 提示', async () => {
+    const manager = new PluginManager(makeStore())
+    const first = await manager.installFromRegistry(
+      entry({ version: '1.0.0', permissions: ['notify'], signature: sign(CODE) }),
+      [PUBLIC_KEY_PEM]
+    )
+    expect(first.success).toBe(true)
+    expect(manager.enable('market-demo')).toBe(true)
+
+    const upgraded = await manager.installFromRegistry(
+      entry({ version: '2.0.0', permissions: ['notify', 'aria2:write'], signature: sign(CODE) }),
+      [PUBLIC_KEY_PEM],
+      { upgrade: true }
+    )
+
+    expect(upgraded.success).toBe(true)
+    expect(String(upgraded.warning)).toContain('PERMISSIONS_EXPANDED:aria2:write')
+    expect(upgraded.plugin?.enabled).toBe(false)
+    expect(manager.getPlugins().find(plugin => plugin.manifest.id === 'market-demo')?.enabled).toBe(false)
+    const disabled = (manager as unknown as { store: { get: (key: string) => unknown } }).store.get('disabledPlugins') as string[]
+    expect(disabled).toContain('market-demo')
+  })
+
+  it('升级未新增权限时保留启用状态', async () => {
+    const manager = new PluginManager(makeStore())
+    await manager.installFromRegistry(
+      entry({ version: '1.0.0', permissions: ['notify'], signature: sign(CODE) }),
+      [PUBLIC_KEY_PEM]
+    )
+    expect(manager.enable('market-demo')).toBe(true)
+
+    const upgraded = await manager.installFromRegistry(
+      entry({ version: '2.0.0', permissions: ['notify'], signature: sign(CODE) }),
+      [PUBLIC_KEY_PEM],
+      { upgrade: true }
+    )
+
+    expect(upgraded.success).toBe(true)
+    expect(upgraded.warning).toBeUndefined()
+    expect(upgraded.plugin?.enabled).toBe(true)
+  })
+})
+
+describe('安装下载的重定向（低1：SSRF 纵深）', () => {
+  it('entryUrl 返回 3xx 时拒绝安装且不跟随跳转', async () => {
+    const fetchMock = vi.fn(async (_url: string, init?: { redirect?: string }) => {
+      expect(init?.redirect).toBe('manual')
+      return {
+        ok: false,
+        status: 302,
+        headers: { get: () => 'http://127.0.0.1/payload.js' },
+        arrayBuffer: async () => new ArrayBuffer(0)
+      }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const manager = new PluginManager(makeStore())
+    const result = await manager.installFromRegistry(entry({ signature: sign(CODE) }), [PUBLIC_KEY_PEM])
+
+    expect(result.success).toBe(false)
+    expect(result.error).toBe('REDIRECT_NOT_ALLOWED')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+})

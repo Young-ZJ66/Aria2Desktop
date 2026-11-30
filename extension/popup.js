@@ -266,6 +266,24 @@ function startPairing() {
   chrome.runtime.sendMessage({ action: 'startPairing' }).catch(() => {})
 }
 
+/** 低4：解除配对/关闭扩展时回收可选权限，避免扩展长期持有全站访问能力 */
+async function releaseOptionalPermissions({ includeCookies = false } = {}) {
+  snifferPermissionGranted = false
+  if (!chrome.permissions?.remove) return
+  try {
+    await chrome.permissions.remove({ origins: ['http://*/*', 'https://*/*'] })
+  } catch (error) {
+    // 权限可能已被用户手动回收：留痕即可，不打断解除流程
+    console.warn('回收站点访问权限失败:', error)
+  }
+  if (!includeCookies) return
+  try {
+    await chrome.permissions.remove({ permissions: ['cookies'] })
+  } catch (error) {
+    console.warn('回收 cookies 权限失败:', error)
+  }
+}
+
 async function unpair() {
   if (!unpairArmed) {
     unpairArmed = true
@@ -291,6 +309,8 @@ async function unpair() {
   // 解除配对必须同时清掉配对 token，否则扩展仍然"已授权"，只是界面显示未配对
   if (configCache) configCache = Object.assign({}, configCache, { token: '' })
   await saveConfig()
+  // 低4：解除配对后站点访问与 cookies 权限都不再需要，顺手回收
+  await releaseOptionalPermissions({ includeCookies: true })
   // 提示要说清"服务端到底撤没撤"：只说"已解除配对"会让用户以为授权也没了
   if (revoked && revoked.revoked === true) {
     showFeedback(i18n('unpairDoneRevoked'))
@@ -836,10 +856,9 @@ async function streamAllPlaylists() {
 function renderBatchProgress() {
   const bar = $('batchProgress')
   if (!bar) return
-  if (!batchState || (!batchState.running && batchState.settled >= batchState.total)) {
-    // 跑完了就不再占位：结果已经由 showFeedback 提示过，留着反而像"还在跑"
-    if (!batchState || !batchState.running) { bar.hidden = true; return }
-  }
+  // 低7：只有"确实在跑"才显示进度条；跑完/未开始/批次中断都要复位隐藏，
+  // 否则上一批的进度会一直挂在界面上，看起来像还在下载
+  if (!batchState || !batchState.running) { bar.hidden = true; return }
   bar.hidden = false
   const text = $('batchProgressText')
   if (text) text.textContent = i18n('batchProgress', [String(batchState.settled), String(batchState.total), String(batchState.failed)])
@@ -929,7 +948,12 @@ function bindEvents() {
   })
   $('saveBtn').addEventListener('click', saveConfig)
   for (const id of ['host', 'port', 'secret']) $(id).addEventListener('input', updateEndpoint)
-  $('enabled').addEventListener('change', async (event) => { const saved = await patchConfig({ enabled: event.target.checked }); if (!saved) event.target.checked = !event.target.checked })
+  $('enabled').addEventListener('change', async (event) => {
+    const saved = await patchConfig({ enabled: event.target.checked })
+    if (!saved) { event.target.checked = !event.target.checked; return }
+    // 低4：关闭扩展即回收站点访问权限，避免"关掉了却仍能读全站"
+    if (!event.target.checked) await releaseOptionalPermissions()
+  })
   $('interceptAll').addEventListener('change', async (event) => { const saved = await patchConfig({ interceptAll: event.target.checked }); if (!saved) event.target.checked = !event.target.checked })
   $('allowCookies').addEventListener('change', async (event) => {
     const enabled = event.target.checked
@@ -966,4 +990,8 @@ async function init() {
   switchTab('tasks')
 }
 
-init().catch(() => { /* popup 初始化失败时保留静态界面 */ })
+init().catch((error) => {
+  // 中5：初始化失败不能静默——至少显示断连态并留下日志
+  console.warn('popup 初始化失败:', error)
+  setStatus('disconnected', i18n('initFailed'), i18n('initFailed'))
+})
