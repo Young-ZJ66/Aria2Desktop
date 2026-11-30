@@ -82,12 +82,12 @@ describe('archiveService 第二批分支补测', () => {
     try {
       delete process.env.SystemRoot
       process.env.windir = 'D:\\Windows'
-      const fromWindir = resolveTarCommandForTest()
+      const fromWindir = resolveTarCommandForTest('win32')
       expect(fromWindir).toEqual(expect.arrayContaining(['D:\\Windows\\System32\\tar.exe']))
 
       delete process.env.SystemRoot
       delete process.env.windir
-      const fallback = resolveTarCommandForTest()
+      const fallback = resolveTarCommandForTest('win32')
       expect(fallback.length).toBeGreaterThanOrEqual(2)
     } finally {
       if (saved.SystemRoot === undefined) delete process.env.SystemRoot; else process.env.SystemRoot = saved.SystemRoot

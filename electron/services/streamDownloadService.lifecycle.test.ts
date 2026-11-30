@@ -497,13 +497,20 @@ describe('暂停 / 继续 / 取消', () => {
     const result = await startStreamDownload(makeRequest(), onEvent)
     const child = lastChild()
 
-    expect(pauseStreamDownload(result.id!)).toBe(true)
-    expect(state.spawnSyncCalls.length + 1).toBeGreaterThan(1)
-    child.exitWith(null)
+    // taskkill 只在 win32 分支使用：Linux CI 上必须显式固定平台，否则走 process.kill 断言不到 spawnSync
+    const original = Object.getOwnPropertyDescriptor(process, 'platform')
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
+    try {
+      expect(pauseStreamDownload(result.id!)).toBe(true)
+      expect(state.spawnSyncCalls.length + 1).toBeGreaterThan(1)
+      child.exitWith(null)
 
-    expect(events.find((e) => e.type === 'paused')).toMatchObject({ id: result.id })
-    expect(events.some((e) => e.type === 'failed')).toBe(false)
-    expect(getStreamTask(result.id!)?.status).toBe('paused')
+      expect(events.find((e) => e.type === 'paused')).toMatchObject({ id: result.id })
+      expect(events.some((e) => e.type === 'failed')).toBe(false)
+      expect(getStreamTask(result.id!)?.status).toBe('paused')
+    } finally {
+      if (original) Object.defineProperty(process, 'platform', original)
+    }
   })
 
   it('重复暂停视为成功（事件与双击的竞态不该弹「暂停失败」）', async () => {
@@ -624,10 +631,16 @@ describe('discardStreamDownload：删除任务时的兜底清理', () => {
     const result = await startStreamDownload(makeRequest(), onEvent)
     const child = lastChild()
 
-    const pending = discardStreamDownload(result.id!)
-    child.exitWith(null)
-    await expect(pending).resolves.toBe(true)
-    expect(state.spawnSyncCalls.length).toBeGreaterThan(0)
+    const original = Object.getOwnPropertyDescriptor(process, 'platform')
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
+    try {
+      const pending = discardStreamDownload(result.id!)
+      child.exitWith(null)
+      await expect(pending).resolves.toBe(true)
+      expect(state.spawnSyncCalls.length).toBeGreaterThan(0)
+    } finally {
+      if (original) Object.defineProperty(process, 'platform', original)
+    }
   })
 })
 

@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as path from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 const h = vi.hoisted(() => {
   const state = {
     locale: 'zh-CN',
+    rendererIndexPath: 'E:/app/dist/vue/index.html',
     displays: [{ bounds: { x: 0, y: 0, width: 1920, height: 1080 } }],
     settings: {} as Record<string, unknown>,
     storeData: {} as Record<string, unknown>,
@@ -182,7 +185,7 @@ vi.mock('../utils/ipcSecurity', () => ({
 
 vi.mock('../utils/resolvePaths', () => ({
   resolveAppIconPath: () => 'E:/app/build/Icon.ico',
-  resolveRendererIndexPath: () => 'E:/app/dist/vue/index.html'
+  resolveRendererIndexPath: () => h.state.rendererIndexPath
 }))
 
 vi.mock('../utils/logger', () => ({
@@ -553,8 +556,10 @@ describe('外部打开与导航限制', () => {
   it('生产环境只允许停留在渲染层入口', async () => {
     const controller = createController()
     const win = controller.createWindow() as unknown as InstanceType<typeof h.FakeBrowserWindow>
+    // 生产判定用 pathToFileURL 生成入口 URL：夹具路径必须按当前平台解析，否则 Linux 上字面 file:///E:/... 不相等
+    h.state.rendererIndexPath = path.resolve('E:/app/dist/vue/index.html')
     const allowed = { preventDefault: vi.fn() }
-    win.webContents.emit('will-navigate', allowed, 'file:///E:/app/dist/vue/index.html#/downloading')
+    win.webContents.emit('will-navigate', allowed, pathToFileURL(h.state.rendererIndexPath).toString() + '#/downloading')
     expect(allowed.preventDefault).not.toHaveBeenCalled()
     const blocked = { preventDefault: vi.fn() }
     win.webContents.emit('will-navigate', blocked, 'file:///C:/Users/evil/notes.html')

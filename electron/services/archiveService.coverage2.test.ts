@@ -103,10 +103,12 @@ describe('archiveService 覆盖补测', () => {
     try {
       process.env.SystemRoot = 'Z:\\Windows'
       delete process.env.windir
-      expect(resolveTarCommandForTest()).toEqual(expect.arrayContaining(['Z:\\Windows\\System32\\tar.exe']))
+      expect(resolveTarCommandForTest('win32')).toEqual(expect.arrayContaining(['Z:\\Windows\\System32\\tar.exe']))
       delete process.env.SystemRoot
       delete process.env.windir
-      expect(resolveTarCommandForTest().length).toBeGreaterThanOrEqual(2)
+      expect(resolveTarCommandForTest('win32').length).toBeGreaterThanOrEqual(2)
+      // 默认参数走 process.platform：Linux CI 返回空数组也必须是数组
+      expect(Array.isArray(resolveTarCommandForTest())).toBe(true)
     } finally {
       if (saved.SystemRoot === undefined) delete process.env.SystemRoot; else process.env.SystemRoot = saved.SystemRoot
       if (saved.windir === undefined) delete process.env.windir; else process.env.windir = saved.windir

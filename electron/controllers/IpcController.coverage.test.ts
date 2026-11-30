@@ -194,7 +194,8 @@ vi.mock('../utils/pathRepair', () => ({ undoDuplicatedSegment: () => state.repai
 
 vi.mock('../utils/pathContainment', () => ({
   isPathInside: (target: string, root: string) => {
-    const norm = (p: string) => p.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
+    // 与生产侧一致：Linux 下 'E:/...' 也要按本机绝对路径解析后再比较
+    const norm = (p: string) => path.resolve(p).replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
     const t = norm(target)
     const r = norm(root)
     return t === r || t.startsWith(r + '/')
@@ -320,7 +321,8 @@ vi.mock('../services/engineShutdownService', () => ({
 vi.mock('../utils/downloadPathPolicy', () => ({
   isInsideDownloadRoot: async (target: string, root: string) => {
     if (state.policyThrows) throw new Error('policy boom')
-    const norm = (p: string) => p.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
+    // 与生产侧一致：Linux 下 'E:/...' 也要按本机绝对路径解析后再比较
+    const norm = (p: string) => path.resolve(p).replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
     const t = norm(target)
     const r = norm(root)
     return t === r || t.startsWith(r + '/')
@@ -332,8 +334,12 @@ vi.mock('../../src/shared/fileCategories', () => ({
 }))
 
 function fsKey(p: string): string {
-  // 与 fileHandlers 的 path.resolve(path.normalize(...)) 保持同一口径：Linux 上 'E:/...' 也会被解析成 cwd 下的绝对路径
-  return path.resolve(p).replace(/\\/g, '/')
+  // 与 fileHandlers 的 path.resolve(path.normalize(...)) 保持同一口径：Linux 上 'E:/...' 也会被解析成 cwd 下的绝对路径；
+  // 去掉 cwd 前缀后，测试里以 'E:/...' 登记的夹具键在 Windows/Linux 上都能对上。
+  const resolved = path.resolve(p).replace(/\\/g, '/')
+  const cwd = path.resolve('.').replace(/\\/g, '/')
+  if (resolved === cwd) return ''
+  return resolved.startsWith(cwd + '/') ? resolved.slice(cwd.length + 1) : resolved
 }
 
 vi.mock('fs', () => ({
@@ -670,7 +676,7 @@ describe('文件通道的兜底', () => {
 
   it('修正路径仍失败且非 ENOENT 时该项标记失败', async () => {
     const handlers = await registered()
-    state.repairedPath = 'E:/downloads/Downloads/a.txt'
+    state.repairedPath = path.resolve('E:/downloads/Downloads/a.txt')
     state.statPlan = { 'E:/downloads/Downloads/a.txt': 'EACCES' }
     const result = await handlers.get('delete-files')!({}, ['E:/downloads/Downloads/Downloads/a.txt'])
     expect(result.success).toBe(true)

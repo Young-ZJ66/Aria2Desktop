@@ -115,10 +115,10 @@ function resolveTarCommand(): string {
   return pickTarCommand(process.platform, candidates, candidate => fs.existsSync(candidate))
 }
 
-/** 测试观察口：导出候选构造结果，钉住"候选必须含 Windows 段"这一历史教训 */
-export function resolveTarCommandForTest(): string[] {
+/** 测试观察口：导出候选构造结果，钉住"候选必须含 Windows 段"这一历史教训。平台可注入，便于在非 Windows CI 上覆盖 win32 候选逻辑。 */
+export function resolveTarCommandForTest(platform: string = process.platform): string[] {
   const envRoot = process.env.SystemRoot || process.env.windir || ''
-  return buildTarCandidates(process.platform, envRoot)
+  return buildTarCandidates(platform, envRoot)
 }
 
 /**

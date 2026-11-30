@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events'
+import * as path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 /** RSS 订阅服务分支补测：非 Error 异常、去重键/日志标题回退、校验缺省与 http 端口。 */
@@ -212,13 +213,15 @@ describe('RssSubscriptionService 分支补测：订阅校验缺省', () => {
     const { service } = makeService()
     const validate = (service as unknown as { validateSubscription: (sub: unknown) => { ok: boolean; subscription?: Record<string, unknown> } }).validateSubscription.bind(service)
 
-    const result = validate({ name: ' 订阅 ', url: ' https://example.com/feed ', dir: ' D:/downloads ' })
+    // path.isAbsolute 跨平台判定：Linux 上 'D:/downloads' 不是绝对路径，先按当前平台解析成真实绝对路径再测 trim
+    const dir = path.resolve('D:/downloads')
+    const result = validate({ name: ' 订阅 ', url: ' https://example.com/feed ', dir: ` ${dir} ` })
 
     expect(result.ok).toBe(true)
     expect(result.subscription).toMatchObject({
       name: '订阅',
       url: 'https://example.com/feed',
-      dir: 'D:/downloads',
+      dir,
       intervalMinutes: undefined,
       maxPerFetch: undefined
     })

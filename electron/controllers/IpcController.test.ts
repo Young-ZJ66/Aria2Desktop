@@ -1,3 +1,4 @@
+import * as path from 'node:path'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 
 const h = vi.hoisted(() => {
@@ -178,7 +179,8 @@ vi.mock('../utils/pathRepair', () => ({ undoDuplicatedSegment: () => state.repai
 
 vi.mock('../utils/pathContainment', () => ({
   isPathInside: (target: string, root: string) => {
-    const norm = (p: string) => p.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
+    // 与生产侧一致：Linux 下 'E:/...' 也要按本机绝对路径解析后再比较
+    const norm = (p: string) => path.resolve(p).replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
     const t = norm(target)
     const r = norm(root)
     return t === r || t.startsWith(r + '/')
@@ -295,7 +297,8 @@ vi.mock('../services/engineShutdownService', () => ({
 
 vi.mock('../utils/downloadPathPolicy', () => ({
   isInsideDownloadRoot: async (target: string, root: string) => {
-    const norm = (p: string) => p.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
+    // 与生产侧一致：Linux 下 'E:/...' 也要按本机绝对路径解析后再比较
+    const norm = (p: string) => path.resolve(p).replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '')
     const t = norm(target)
     const r = norm(root)
     return t === r || t.startsWith(r + '/')
@@ -307,7 +310,11 @@ vi.mock('../../src/shared/fileCategories', () => ({
 }))
 
 function fsKey(p: string): string {
-  return p.replace(/\\/g, '/')
+  // 与 fileHandlers 的 path.resolve(path.normalize(...)) 保持同一口径；去掉 cwd 前缀便于用 'E:/...' 登记夹具
+  const resolved = path.resolve(p).replace(/\\/g, '/')
+  const cwd = path.resolve('.').replace(/\\/g, '/')
+  if (resolved === cwd) return ''
+  return resolved.startsWith(cwd + '/') ? resolved.slice(cwd.length + 1) : resolved
 }
 
 vi.mock('fs', () => ({
@@ -650,7 +657,7 @@ describe('外链与文件操作边界', () => {
     expect(await handlers.get('open-path')!({}, 'relative/dir')).toEqual({ success: false, error: 'Path not allowed' })
     expect(await handlers.get('open-path')!({}, '\\\\server\\share')).toEqual({ success: false, error: 'Path not allowed' })
     state.dirs.add('E:/downloads')
-    expect(await handlers.get('open-path')!({}, 'E:/downloads')).toEqual({ success: true })
+    expect(await handlers.get('open-path')!({}, path.resolve('E:/downloads'))).toEqual({ success: true })
   })
 
   it('delete-files 拒绝下载根之外的任务目录', async () => {
@@ -666,7 +673,7 @@ describe('外链与文件操作边界', () => {
     expect(result.success).toBe(true)
     expect(result.results[0]).toEqual({ path: 'E:/downloads/a.zip', success: true })
     expect(result.results[1]).toMatchObject({ path: 'E:/Windows/b.dll', success: false })
-    expect(state.trashCalls.map(p => p.replace(/\\/g, '/'))).toEqual(['E:/downloads/a.zip'])
+    expect(state.trashCalls.map(p => fsKey(p))).toEqual(['E:/downloads/a.zip'])
   })
 
   it('delete-files 把本来就缺失的文件算作成功', async () => {
@@ -679,7 +686,7 @@ describe('外链与文件操作边界', () => {
 describe('磁盘与解压', () => {
   it('磁盘空间换算成字节', async () => {
     const handlers = await registered()
-    expect(await handlers.get('get-disk-free-space')!({}, 'E:/downloads')).toEqual({
+    expect(await handlers.get('get-disk-free-space')!({}, path.resolve('E:/downloads'))).toEqual({
       free: 10 * 1024,
       total: 100 * 1024
     })
@@ -726,7 +733,7 @@ describe('流媒体通道入参校验', () => {
     const handlers = await registered()
     const result = await handlers.get('stream-download-start')!({ sender: { isDestroyed: () => false, send: vi.fn() } }, {
       url: 'https://a',
-      outputDir: 'E:/downloads',
+      outputDir: path.resolve('E:/downloads'),
       playlist: { ids: 'not-an-array' }
     })
     expect(result).toMatchObject({ success: false, code: 'invalid_request' })
@@ -736,7 +743,7 @@ describe('流媒体通道入参校验', () => {
     const handlers = await registered()
     const result = await handlers.get('stream-download-start')!({ sender: { isDestroyed: () => false, send: vi.fn() } }, {
       url: 'https://a',
-      outputDir: 'E:/downloads',
+      outputDir: path.resolve('E:/downloads'),
       merge: true
     })
     expect(result).toEqual({ success: true, id: 's1' })
@@ -977,14 +984,14 @@ describe('文件对话框与资源管理器', () => {
   it('open-path 拒绝空路径与不存在的目录', async () => {
     const handlers = await registered()
     expect(await handlers.get('open-path')!({}, '  ')).toEqual({ success: false, error: 'Invalid path' })
-    expect(await handlers.get('open-path')!({}, 'E:/downloads/none')).toEqual({ success: false, error: 'Path not found' })
+    expect(await handlers.get('open-path')!({}, path.resolve('E:/downloads/none'))).toEqual({ success: false, error: 'Path not found' })
   })
 
   it('open-path 透传 shell 返回的错误文案', async () => {
     const handlers = await registered()
     state.dirs.add('E:/downloads')
     state.openPathError = 'no handler'
-    expect(await handlers.get('open-path')!({}, 'E:/downloads')).toEqual({ success: false, error: 'no handler' })
+    expect(await handlers.get('open-path')!({}, path.resolve('E:/downloads'))).toEqual({ success: false, error: 'no handler' })
   })
 
   it('download-probe-filename 与 resolve-download-conflict 透传给工具函数', async () => {
@@ -1079,13 +1086,13 @@ describe('删除文件的三条兜底路径', () => {
   it('按修正后的重复目录路径删除成功', async () => {
     const handlers = await registered()
     const duplicated = 'E:/downloads/Downloads/x.zip'
-    const repaired = 'E:/downloads/x.zip'
-    state.existsSet.add(repaired)
-    state.files.add(repaired)
-    state.repairedPath = repaired
+    const repairedTarget = path.resolve('E:/downloads/x.zip')
+    state.existsSet.add('E:/downloads/x.zip')
+    state.files.add('E:/downloads/x.zip')
+    state.repairedPath = repairedTarget
     const result = await handlers.get('delete-files')!({}, [duplicated])
-    expect(result.results[0]).toMatchObject({ path: duplicated, success: true, repairedPath: repaired })
-    expect(state.trashCalls.map(p => p.replace(/\\/g, '/'))).toEqual([repaired])
+    expect(result.results[0]).toMatchObject({ path: duplicated, success: true, repairedPath: repairedTarget })
+    expect(state.trashCalls.map(p => p.replace(/\\/g, '/'))).toEqual([repairedTarget.replace(/\\/g, '/')])
   })
 
   it('修正后仍然不存在时按缺失成功', async () => {
@@ -1100,7 +1107,7 @@ describe('删除文件的三条兜底路径', () => {
     const file = 'E:/downloads/a.zip'
     state.files.add(file)
     // trashItem 收到的是 path.resolve 之后的原生分隔符路径
-    state.trashPlan[file.replace(/\//g, '\\')] = 'EBUSY'
+    state.trashPlan[path.resolve(file)] = 'EBUSY'
     const result = await handlers.get('delete-files')!({}, [file])
     expect(result.success).toBe(true)
     expect(result.results[0]).toMatchObject({ success: false })
@@ -1141,7 +1148,7 @@ describe('流媒体与 yt-dlp 通道', () => {
     const send = vi.fn()
     await handlers.get('stream-download-start')!({ sender: { isDestroyed: () => false, send } }, {
       url: 'https://a',
-      outputDir: 'E:/downloads'
+      outputDir: path.resolve('E:/downloads')
     })
     state.streamOnEvent!({ id: 's1', status: 'active' })
     expect(send).toHaveBeenCalledWith('stream-download-event', { id: 's1', status: 'active' })
@@ -1149,7 +1156,7 @@ describe('流媒体与 yt-dlp 通道', () => {
     const deadSend = vi.fn()
     await handlers.get('stream-download-start')!({ sender: { isDestroyed: () => true, send: deadSend } }, {
       url: 'https://a',
-      outputDir: 'E:/downloads'
+      outputDir: path.resolve('E:/downloads')
     })
     state.streamOnEvent!({ id: 's2' })
     expect(deadSend).not.toHaveBeenCalled()
@@ -1320,7 +1327,7 @@ describe('托盘、主题与系统探测', () => {
   it('statfs 失败时回落未知哨兵', async () => {
     const handlers = await registered()
     state.statfsThrows = true
-    expect(await handlers.get('get-disk-free-space')!({}, 'E:/downloads')).toEqual({ free: -1, total: -1 })
+    expect(await handlers.get('get-disk-free-space')!({}, path.resolve('E:/downloads'))).toEqual({ free: -1, total: -1 })
   })
 })
 
