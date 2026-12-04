@@ -1,59 +1,62 @@
-# v1.5.2 更新日志
+# v1.5.3 更新日志
+
+本轮是一次代码审查后的集中修复：修正下载调度、Web 控制台、浏览器扩展、插件与更新流程中会导致数据不一致或功能失效的问题，并把“删除任务”收紧为显式授权。
 
 ## 🔒 安全与权限
 
-- **Web 控制台会话隔离**：每次登录创建独立服务端会话（最多 100 个、8 小时过期），退出只吊销当前会话，不再互相顶掉；SSE 连接在会话或令牌被吊销时立即断开。
-- **Web 控制台访问控制**：登录与任务接口增加速率限制；非 GET 请求校验 Origin / Referer / Host；Cookie 增加反向代理下的 Secure 判定；畸形 Cookie / Host 返回 400 而不是 500。
-- **Web 控制台稳定性**：修复 allowedIps 空 CIDR 位被当成 /0 匹配全部 IPv4、localhost / ::1 规则失效的问题；SSE 增加背压和 1 MiB 慢客户端断连保护；审计日志对 URL 凭据脱敏并限制长度。
-- **扩展配对收紧**：支持扩展 ID 白名单（ARIA2_EXTENSION_ALLOWED_IDS，未配置时保持兼容）；配对确认框展示扩展名称、ID、来源与实际授权范围；默认权限收窄为添加下载、读取任务、暂停/恢复任务与流媒体控制，删除任务需单独的 tasks:delete 权限。
-- **扩展消息与配置校验**：消息处理校验发送方；保存配置时校验主机名、端口、路径与令牌格式。
-- **Webhook SSRF 防护**：投递前解析 A/AAAA 并逐个校验私网、回环、链路本地与 CGNAT 地址，3xx 不再跟随；密钥反查失败时直接失败，不再降级为无签名投递。
-- **插件隔离**：插件 worker 只继承白名单环境变量；插件 vm 禁用 eval / new Function；本地插件加载时复验 SHA-256 与 Ed25519 签名，升级新增权限时强制停用并提示。
-- **MCP 权限**：resources/read、prompts/get 补 tasks:read 校验；tools/call 未登记作用域直接拒绝；破坏性工具继续要求 confirm。
-- **IPC 与外部链接**：IPC 入口改为默认拒绝（fail-closed），处理器异常统一转成通道 failureValue 并记录日志；外部链接仅放行白名单站点；更新说明改用纯文本渲染；CSP 在 index.html 与响应头使用同一策略。
-- **更新安装安全**：安装包路径必须位于临时目录；不再信任 update-state.json 中的 downloadedPath；下载冲突目标限制在下载根目录内。
+- **删除任务需要显式授权**：默认配对得到的扩展权限不再包含删除任务，MCP 的删除类工具与任务接口的删除动作统一要求 `tasks:delete`。
+- **配对时可选授予删除权限**：确认框新增「允许并可删除任务」，需要时显式授予；回车、Esc 与直接关闭窗口一律按拒绝处理。
+- **可撤销已配对扩展**：设置页列出已配对的扩展，可随时撤销某个扩展的令牌，不必再靠扩展自行解除配对。
+- **反向代理部署可用**：开启“信任代理”后按转发头校验 Host 与同源，写入类请求不再被 403 拒绝。
+- 修复插件崩溃重启时沿用旧代码、无法停用的问题。
 
 ## 🛠 修复
 
-- 修复 MV3 扩展 Service Worker 冷启动时“拦截所有下载”间歇失效的问题；移除未使用的 scripting 权限，解除配对时回收可选站点权限。
-- 修复关闭主窗口且托盘被关闭后应用进程仍常驻、窗口无法再被唤出的问题；关闭窗口前先确认托盘可用。
-- 修复渲染进程连续崩溃计数永不归零、稳定后偶发崩溃仍弹人工对话框的问题。
-- 修复流媒体下载并发上限在检查与登记之间的竞态，超过 3 条的请求不再穿透。
-- 修复自动重试不区分错误码、按任务名共享重试计数的问题，只对可恢复错误重试并按 gid 独立计数。
-- 修复插件市场与插件下载跟随重定向扩大 SSRF 面、插件升级保留旧启用状态导致权限静默扩张的问题。
-- 修复 Web 控制台退出登录静默失败、内部异常信息直接回显、SSE 慢客户端缓冲无上限的问题。
+- 修复 Web 控制台使用细粒度令牌登录后立刻 401（服务端每小时被重启、会话被清空）的问题。
+- 修复 Web 控制台退出时审计日志被清空、历史记录丢失；超大请求体现在会返回 413 而不是连接重置。
+- 修复审计日志截断中文时长时间占用主进程的问题。
+- 修复配置多个监听文件夹后新文件永远不会被导入的问题。
+- 修复在调度时间窗之外重启后，暂停任务被误记为用户暂停、时间窗内也不会自动下载的问题。
+- 修复修改 RPC 端口或密钥后旧引擎被强制结束、任务中断的问题。
+- 修复重启后暂停任务显示 0 B / 0% 的问题。
+- 修复“打开文件 / 打开目录”在完成列表有多条任务时打开错误任务的问题。
+- 修复托盘已关闭时最小化到托盘导致窗口无法再唤出的问题。
+- 修复任务选项可注入 aria2 配置、历史记录过多导致数据库报错、完成规则重名覆盖文件、限速清理失败不重试等问题。
+- 修复 RSS 订阅超长正则静默失效、畸形跳转地址导致请求挂起的问题。
+- 修复扩展批量添加超时后重发产生重复任务、ffmpeg 自动安装跨分区失败、更新包校验状态丢失等问题。
 
 ---
 
-**完整变更对比**：https://github.com/Young-ZJ66/Aria2Desktop/compare/v1.5.1...v1.5.2
+**完整变更对比**：https://github.com/Young-ZJ66/Aria2Desktop/compare/v1.5.2...v1.5.3
 
 ---
 
-# v1.5.2 Release Notes
+# v1.5.3 Release Notes
+
+A review-driven hardening release: it fixes defects in download scheduling, the Web Console, the browser extension, plugins and the update flow, and makes deleting tasks an explicit permission.
 
 ## 🔒 Security and permissions
 
-- **Isolated Web Console sessions**: each login now gets its own server-side session (up to 100, 8-hour expiry); signing out revokes only the current session instead of logging everyone out. SSE connections close as soon as their session or token is revoked.
-- **Web Console access controls**: rate limits for login and task endpoints; Origin / Referer / Host validation on non-GET requests; proxy-aware Secure cookie handling; malformed Cookie / Host values return 400 instead of 500.
-- **Web Console hardening**: fixed allowedIps rules where an empty CIDR prefix matched all IPv4 addresses and localhost / ::1 rules were rejected; added SSE backpressure with a 1 MiB slow-client cutoff; audit logs redact URL credentials and cap entry size.
-- **Stricter extension pairing**: optional extension-ID allowlist (ARIA2_EXTENSION_ALLOWED_IDS, backward compatible when unset); the confirmation dialog shows the extension name, ID, origin and granted scopes; default scopes are limited to adding downloads, reading tasks, pause/resume and stream control, while deleting tasks requires the separate tasks:delete scope.
-- **Extension message and settings validation**: messages must come from the extension itself; saved settings validate host, port, path and token format.
-- **Webhook SSRF protection**: before delivery, all resolved A/AAAA addresses are checked against private, loopback, link-local and CGNAT ranges; redirects are no longer followed; failed signing-key lookup now fails instead of falling back to unsigned delivery.
-- **Plugin isolation**: plugin workers inherit only an allowlisted environment; the plugin VM disables eval / new Function; local plugins are re-verified against their SHA-256 and Ed25519 signature on load, and upgrades that add permissions force the plugin to stay disabled with a warning.
-- **MCP permissions**: resources/read and prompts/get now require tasks:read; tools/call rejects tools without a registered scope; destructive tools still require confirm.
-- **IPC and external links**: IPC entry points are now fail-closed, handler exceptions are converted to the channel failureValue and logged; external links are limited to allowlisted sites; update notes are rendered as plain text; index.html and response headers share one CSP policy.
-- **Update installer safety**: installer paths must stay inside the temp directory; downloadedPath from update-state.json is no longer trusted; download-conflict targets are constrained to the download root.
+- **Deleting tasks now needs an explicit grant**: default paired scopes no longer include task removal; MCP delete tools and the task endpoints require `tasks:delete`.
+- **Pairing offers the delete permission**: the confirmation dialog adds “Allow + remove tasks”; Enter, Esc and closing the dialog still mean deny.
+- **Paired extensions can be revoked**: the settings page lists paired extensions and revokes any token at any time.
+- **Reverse-proxy deployments work**: with “trust proxy” enabled, Host and same-origin checks use the forwarded headers instead of rejecting every write with 403.
+- Fixed plugin crash restarts re-activating stale code that could not be disabled.
 
 ## 🛠 Fixes
 
-- Fixed MV3 extension interception intermittently failing when the service worker cold-starts; removed the unused scripting permission and release optional site permissions when unpairing.
-- Fixed the app staying resident with no way to restore the window after closing it while the tray was disabled; the close handler now checks tray availability first.
-- Fixed the renderer crash counter never resetting, which caused a manual dialog even after the app had stabilised following a later one-off crash.
-- Fixed the race between the stream-download concurrency check and registration that could exceed the 3-download limit.
-- Fixed auto-retry retrying non-recoverable errors and sharing counters by task name; retries now use an error-code allowlist and count per gid.
-- Fixed plugin market/plugin downloads following redirects and expanding the SSRF surface, and plugin upgrades silently expanding permissions.
-- Fixed Web Console sign-out failing silently, internal error messages leaking to clients, and unbounded SSE buffering for slow clients.
+- Fixed the Web Console logging out fine-grained tokens right after login because a token bookkeeping write restarted the server and dropped every session.
+- Fixed the audit log being overwritten with an empty list on exit, and oversized bodies now return 413 instead of a reset connection.
+- Fixed audit truncation blocking the main process on non-ASCII text.
+- Fixed watch folders: with two or more folders enabled, new files were never imported.
+- Fixed paused tasks being marked as user-paused after an out-of-window restart, so they never resumed in the next window.
+- Fixed the old engine being force-killed when the RPC port or secret changed, and quit/restart racing each other.
+- Fixed paused tasks showing 0 B / 0% after a restart.
+- Fixed “open file / open folder” opening the oldest completed task instead of the one just finished.
+- Fixed a destroyed window when minimizing to a disabled tray, option values injecting newlines into aria2.conf, and history cleanup failing past 32766 rows.
+- Fixed speed-limit cleanup not being retried, completion rules overwriting same-named files, and RSS regexes longer than 200 characters being silently disabled.
+- Fixed duplicate tasks after extension batch timeouts, ffmpeg installs failing across filesystems, and the update checksum state being lost when reusing a downloaded package.
 
 ---
 
-**Full changelog**: https://github.com/Young-ZJ66/Aria2Desktop/compare/v1.5.1...v1.5.2
+**Full changelog**: https://github.com/Young-ZJ66/Aria2Desktop/compare/v1.5.2...v1.5.3
