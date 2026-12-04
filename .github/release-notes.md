@@ -1,7 +1,5 @@
 # v1.5.3 更新日志
 
-本轮是一次代码审查后的集中修复：修正下载调度、Web 控制台、浏览器扩展、插件与更新流程中会导致数据不一致或功能失效的问题，并把“删除任务”收紧为显式授权。
-
 ## 🔒 安全与权限
 
 - **删除任务需要显式授权**：默认配对得到的扩展权限不再包含删除任务，MCP 的删除类工具与任务接口的删除动作统一要求 `tasks:delete`。
@@ -32,8 +30,6 @@
 ---
 
 # v1.5.3 Release Notes
-
-A review-driven hardening release: it fixes defects in download scheduling, the Web Console, the browser extension, plugins and the update flow, and makes deleting tasks an explicit permission.
 
 ## 🔒 Security and permissions
 
