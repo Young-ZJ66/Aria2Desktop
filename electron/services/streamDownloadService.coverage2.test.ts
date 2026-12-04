@@ -34,6 +34,8 @@ const h = vi.hoisted(() => {
     mkdirSyncError: null as unknown,
     /** 非空时下一次 mkdtempSync 抛出该值（可为非 Error），用于覆盖 String(error) 分支 */
     mkdtempSyncError: null as unknown,
+    /** 非空时下一次写入归属信息文件抛出该值，用于覆盖 writeStreamTempOwner 的 catch 分支 */
+    writeOwnerError: null as Error | null,
     /** 非空时 ffmpeg 探测会挂起，直到用例释放：用于制造「准备阶段」的并发窗口 */
     ffmpegGate: null as Promise<void> | null,
     tempRoot: '',
@@ -63,6 +65,15 @@ vi.mock('fs', async (importOriginal) => {
         throw error
       }
       return (actual.mkdtempSync as any)(...args)
+    },
+    writeFileSync: (...args: any[]) => {
+      const target = String(args[0] ?? '')
+      if (state.writeOwnerError !== null && target.endsWith('.aria2desktop-owner.json')) {
+        const error = state.writeOwnerError
+        state.writeOwnerError = null
+        throw error
+      }
+      return (actual.writeFileSync as any)(...args)
     }
   }
 })
@@ -245,6 +256,7 @@ beforeEach(() => {
   state.safeUrlOverride = false
   state.mkdirSyncError = null
   state.mkdtempSyncError = null
+  state.writeOwnerError = null
   state.notificationSupported = false
   state.trashError = null
   state.logs.info.length = 0
@@ -1153,5 +1165,16 @@ describe('coverage2：流媒体边界与防御分支', () => {
     } finally {
       if (original) Object.defineProperty(process, 'platform', original)
     }
+  })
+})
+
+describe('临时目录归属信息写入失败', () => {
+  it('写入归属信息文件抛错时只记 warn，不影响任务启动', async () => {
+    state.writeOwnerError = new Error('owner boom')
+
+    const result = await startStreamDownload(makeRequest(), makeEvents().onEvent)
+
+    expect(result.success).toBe(true)
+    expect(state.logs.warn).toContain('[StreamDownload] 写入流媒体临时目录归属信息失败:')
   })
 })

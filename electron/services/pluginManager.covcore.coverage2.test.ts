@@ -146,4 +146,15 @@ describe('pluginManager 补测：桥接缺项与 runtime 缺省', () => {
     const info = manager.getPlugins().find(item => item.manifest.id === 'idle-plugin')
     expect(info?.runtime).toBe('none')
   })
+
+  it('shutdown 清理全部重启定时器（clearRestartTimer 调用点）', () => {
+    const manager = new PluginManager(makeStore())
+    const timer = setTimeout(() => {}, 100000)
+    ;(manager as any).restartTimers.set('p1', timer)
+
+    manager.shutdown()
+
+    expect((manager as any).restartTimers.size).toBe(0)
+    clearTimeout(timer)
+  })
 })

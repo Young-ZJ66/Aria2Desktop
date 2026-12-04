@@ -103,3 +103,46 @@ describe('buildAdd 的缺省分支', () => {
     expect(host.logger.warn).toHaveBeenCalledWith('代扩展创建任务失败: engine down')
   })
 })
+
+describe('buildAdd 幂等缓存容量上限', () => {
+  it('缓存超过上限时按最旧顺序淘汰（while 循环删除）', async () => {
+    h.state.settings = { download: { defaultDir: 'D:\\Downloads' }, category: { categories: [] } }
+    const host = makeHost()
+    const makeId = (i: number) => 'req-' + String(100000 + i)
+
+    for (let i = 0; i < 1001; i += 1) {
+      const result = await buildAdd(host, 'https://example.com/pkg.zip', '', {}, makeId(i))
+      expect(result.status).toBe(200)
+    }
+
+    const rpcBefore = h.state.rpcCalls.length
+    // 最旧的 makeId(0) 已被淘汰：再次提交会真的新建任务
+    const evicted = await buildAdd(host, 'https://example.com/pkg.zip', '', {}, makeId(0))
+    expect(h.state.rpcCalls.length).toBe(rpcBefore + 1)
+    expect(evicted.payload.deduplicated).toBeUndefined()
+
+    // 仍在缓存内的条目命中幂等缓存
+    const cached = await buildAdd(host, 'https://example.com/pkg.zip', '', {}, makeId(500))
+    expect(cached.payload.deduplicated).toBe(true)
+  })
+
+  it('缓存条目超过 TTL 后按过期清理（再次提交会重新建任务）', async () => {
+    h.state.settings = { download: { defaultDir: 'D:\\Downloads' }, category: { categories: [] } }
+    const host = makeHost()
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date(Date.now() + 24 * 60 * 60 * 1000))
+      const rpcBefore = h.state.rpcCalls.length
+      const result = await buildAdd(host, 'https://example.com/pkg.zip', '', {}, 'ttl-000001')
+      expect(result.status).toBe(200)
+      expect(h.state.rpcCalls.length).toBe(rpcBefore + 1)
+      expect(result.payload.deduplicated).toBeUndefined()
+
+      // 立即再提交同 id：新条目未过 TTL，命中缓存
+      const again = await buildAdd(host, 'https://example.com/pkg.zip', '', {}, 'ttl-000001')
+      expect(again.payload.deduplicated).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})

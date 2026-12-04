@@ -251,3 +251,25 @@ describe('WatchFolderService 配置校验与通道注册', () => {
     }
   })
 })
+
+describe('WatchFolderService 补测：待清理记录的清理路径', () => {
+  it('扫描后清理掉文件夹前缀内已不在列表中的待清理记录', async () => {
+    const { service } = makeService({ watchFolders: [folderConfig()] })
+    const ghost = path.join(tmpDir, 'ghost.torrent')
+    ;(service as any).uncleanedImports.set(ghost, { size: 1, mtimeMs: 1 })
+
+    await service.scanNow('folder-1')
+
+    expect((service as any).uncleanedImports.has(ghost)).toBe(false)
+  })
+
+  it('删除文件夹时清掉该目录前缀下的待清理记录', () => {
+    const { service } = makeService({ watchFolders: [folderConfig()] })
+    const pending = path.join(tmpDir, 'x.torrent')
+    ;(service as any).uncleanedImports.set(pending, { size: 1, mtimeMs: 1 })
+
+    ;(service as any).deleteFolder('folder-1')
+
+    expect((service as any).uncleanedImports.has(pending)).toBe(false)
+  })
+})

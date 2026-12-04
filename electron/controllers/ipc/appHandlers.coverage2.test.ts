@@ -15,6 +15,7 @@ const h = vi.hoisted(() => {
     exists: false,
     copyCalls: [] as { from: string; to: string }[],
     hasWindow: true,
+    extensionServer: null as any,
     logs: [] as unknown[][]
   }
   return { state }
@@ -113,7 +114,7 @@ function register() {
     pluginMarket: {},
     getMainWindow: () => (state.hasWindow ? { id: 1 } : null),
     getExtensionConnection: () => null,
-    getExtensionApiServer: () => null,
+    getExtensionApiServer: () => state.extensionServer,
     setHistoryDatabase: vi.fn(),
     getHistoryDatabase: () => null,
     handle: (channel: string, handler: (event: unknown, ...args: any[]) => any) => handlers.set(channel, handler),
@@ -211,5 +212,15 @@ describe('appHandlers 补测：空值与异常类型边界', () => {
     ;(webConsoleServer.createPairingCode as ReturnType<typeof vi.fn>).mockReturnValue({ code: '123456', expiresAt: 1 })
     const { handlers } = register()
     expect(handlers.get('web-console-pairing-code')!({})).toEqual({ code: '123456', expiresAt: 1 })
+  })
+
+  it('extension-revoke 在扩展服务器抛错时返回 0', async () => {
+    const { handlers } = register()
+    state.extensionServer = { revokeExtension: () => { throw new Error('boom') } }
+    try {
+      await expect(handlers.get('extension-revoke')!({}, 'ext-1')).resolves.toBe(0)
+    } finally {
+      state.extensionServer = null
+    }
   })
 })
