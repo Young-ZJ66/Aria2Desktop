@@ -105,6 +105,22 @@ describe('Aria2ConfigManager', () => {
     expect(manager.getConfigValue('bt-tracker')).toBe('udp://a.example:1/announce,udp://b.example:2/announce')
   })
 
+  it('值里含换行/回车等控制字符时拒绝写入，文件与内存态都保持原样', () => {
+    writeConfig('dir=D:/Downloads\nrpc-listen-port=6800\n')
+    const manager = new Aria2ConfigManager(configPath)
+
+    // 换行之后的内容会成为一条独立配置——这正是向 aria2.conf 注入选项的手段
+    expect(() => manager.setConfigValue('bt-tracker', 'udp://a.example:1/announce\non-download-complete=calc.exe')).toThrow()
+    // 一批里只要有一项非法，整批都不生效（不留下"半批已写入"的状态）
+    expect(() => manager.setMultipleConfigs({ 'max-tries': 5, dir: 'D:/x\r\non-download-complete=calc.exe' })).toThrow()
+    manager.flushSave()
+
+    expect(readConfig()).toBe('dir=D:/Downloads\nrpc-listen-port=6800\n')
+    expect(manager.getConfigValue('bt-tracker')).toBeUndefined()
+    expect(manager.getConfigValue('max-tries')).toBeUndefined()
+    expect(manager.getConfigValue('dir')).toBe('D:/Downloads')
+  })
+
   it('CRLF 文件解析时不留回车符', () => {
     writeConfig('dir=D:/Downloads\r\nrpc-listen-port=6800\r\n')
     const manager = new Aria2ConfigManager(configPath)

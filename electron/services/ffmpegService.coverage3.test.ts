@@ -9,7 +9,11 @@ const h = vi.hoisted(() => ({
     temp: '',
     behavior: { code: 0, stdout: '', stderr: '', errorCode: '', rawError: undefined as unknown },
     mkdirRawError: undefined as unknown,
-    renameStagingRawError: undefined as unknown
+    renameStagingRawError: undefined as unknown,
+    /** 从系统临时目录发起的 rename 一律失败（模拟 /tmp 是 tmpfs、与 userData 不在同一文件系统） */
+    renameTempRawError: undefined as unknown,
+    /** 删除备份目录失败（模拟 Windows 上旧版可执行文件仍被进程占用） */
+    removeBackupRawError: undefined as unknown
   },
   fetchText: vi.fn(),
   downloadToFile: vi.fn(),
@@ -47,10 +51,20 @@ vi.mock('fs', async (importOriginal) => {
       return (actual.mkdirSync as (...args: unknown[]) => unknown)(target, options)
     },
     renameSync: (from: fs.PathLike, to: fs.PathLike) => {
-      if (h.state.renameStagingRawError !== undefined && String(from).endsWith('bin')) {
+      if (h.state.renameTempRawError !== undefined && String(from).startsWith(h.state.temp)) {
+        throw h.state.renameTempRawError
+      }
+      if (h.state.renameStagingRawError !== undefined && String(from).includes('ffmpeg.staging')) {
         throw h.state.renameStagingRawError
       }
       return actual.renameSync(from, to)
+    },
+    rmSync: (target: fs.PathLike, options?: unknown) => {
+      // 只在备份已经存在时才失败：安装前清理旧备份的那次 rmSync 不受影响
+      if (h.state.removeBackupRawError !== undefined && String(target).endsWith('.backup') && actual.existsSync(target)) {
+        throw h.state.removeBackupRawError
+      }
+      return (actual.rmSync as (...args: unknown[]) => unknown)(target, options)
     }
   }
   return { ...patched, default: patched }
@@ -127,6 +141,8 @@ beforeEach(() => {
   h.state.behavior = { code: 0, stdout: versionOutput('20261001'), stderr: '', errorCode: '', rawError: undefined }
   h.state.mkdirRawError = undefined
   h.state.renameStagingRawError = undefined
+  h.state.renameTempRawError = undefined
+  h.state.removeBackupRawError = undefined
   h.fetchText.mockReset()
   h.downloadToFile.mockReset()
   h.computeFileSha256.mockReset()
@@ -210,5 +226,65 @@ describe('ffmpeg 安装收尾与回滚补测', () => {
     const result = await installFfmpeg()
     expect(result.success).toBe(false)
     expect(result.error).toBe('mkdir-raw-failure')
+  })
+})
+
+describe('ffmpeg staging 位置与备份清理', () => {
+  function stagingLeftovers(): string[] {
+    return fs.readdirSync(h.state.userData).filter((name) => name.startsWith('ffmpeg.staging-'))
+  }
+
+  function exdevError(): NodeJS.ErrnoException {
+    return Object.assign(new Error('Invalid cross-device link'), { code: 'EXDEV' })
+  }
+
+  it('staging 放在 userData 下：系统临时目录跨文件系统（rename 报 EXDEV）也能装好', async () => {
+    // Linux 的 /tmp 常是 tmpfs：从那里 rename 到 userData 必然 EXDEV
+    h.state.renameTempRawError = exdevError()
+
+    const result = await installFfmpeg()
+
+    expect(result.success).toBe(true)
+    expect(result.version).toEqual(expect.any(String))
+    expect(fs.readFileSync(installedBinary(), 'utf8')).toBe('binary')
+    expect(stagingLeftovers()).toEqual([])
+  })
+
+  it('userData 自身跨文件系统时退回复制并删除源目录', async () => {
+    h.state.renameTempRawError = exdevError()
+    h.state.renameStagingRawError = exdevError()
+
+    const result = await installFfmpeg()
+
+    expect(result.success).toBe(true)
+    expect(fs.readFileSync(installedBinary(), 'utf8')).toBe('binary')
+    expect(stagingLeftovers()).toEqual([])
+  })
+
+  it('备份删不掉时不回滚已经装好并自检通过的新版本', async () => {
+    fs.mkdirSync(installedDir(), { recursive: true })
+    fs.writeFileSync(installedBinary(), 'old-binary')
+    // Windows：旧版 ffmpeg.exe 还被某个进程运行着，删除备份报 EBUSY
+    h.state.removeBackupRawError = Object.assign(new Error('busy'), { code: 'EBUSY' })
+
+    const result = await installFfmpeg()
+
+    expect(result.success).toBe(true)
+    expect(fs.readFileSync(installedBinary(), 'utf8')).toBe('binary')
+    expect(fs.existsSync(installedDir() + '.backup')).toBe(true)
+  })
+
+  it('自检失败时从备份恢复旧版本（staging 改到 userData 后回滚路径仍可用）', async () => {
+    fs.mkdirSync(installedDir(), { recursive: true })
+    fs.writeFileSync(installedBinary(), 'old-binary')
+    h.state.behavior = { code: 1, stdout: '', stderr: 'broken', errorCode: '', rawError: undefined }
+
+    const result = await installFfmpeg()
+
+    expect(result.success).toBe(false)
+    expect(result.error).toContain('broken')
+    expect(fs.readFileSync(installedBinary(), 'utf8')).toBe('old-binary')
+    expect(fs.existsSync(installedDir() + '.backup')).toBe(false)
+    expect(stagingLeftovers()).toEqual([])
   })
 })

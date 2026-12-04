@@ -3,6 +3,7 @@ import {
   hostHeaderHostname,
   ipMatchesRule,
   ipv4ToInt,
+  isLoopbackAddress,
   isLoopbackHostname,
   isSameOrigin,
   normalizeIp,
@@ -59,6 +60,16 @@ describe('webConsoleNet coverage2', () => {
     expect(isLoopbackHostname('localhost')).toBe(true)
     expect(isLoopbackHostname('::1')).toBe(true)
     expect(isLoopbackHostname('192.168.1.1')).toBe(false)
+  })
+
+  it('isLoopbackAddress 只认 127.0.0.0/8 与 ::1（含 IPv4-mapped 写法），不解析主机名', () => {
+    expect(isLoopbackAddress('127.0.0.1')).toBe(true)
+    expect(isLoopbackAddress('::1')).toBe(true)
+    expect(isLoopbackAddress('::ffff:127.0.0.1')).toBe(true)
+    expect(isLoopbackAddress('127.0.0.2')).toBe(true)
+    expect(isLoopbackAddress('192.168.1.20')).toBe(false)
+    expect(isLoopbackAddress('localhost')).toBe(false)
+    expect(isLoopbackAddress('')).toBe(false)
   })
 
   it('hostHeaderHostname 去端口/方括号，畸形 Host 返回 null（110/113）', () => {

@@ -18,7 +18,9 @@ const h = vi.hoisted(() => {
     spawnSyncCalls: [] as any[],
     chmodCalls: [] as any[],
     logs: { debug: [] as any[], info: [] as any[], warn: [] as any[], error: [] as any[] },
-    configManagers: [] as any[]
+    configManagers: [] as any[],
+    shutdownStarted: false,
+    connectCalls: [] as number[]
   }
   return { state }
 })
@@ -67,7 +69,8 @@ vi.mock('net', () => ({
     setTimeout(ms: number) { this.timeoutMs = ms; return this }
     once(event: string, cb: (arg?: unknown) => void) { this.handlers[event] = cb; return this }
     on(event: string, cb: (arg?: unknown) => void) { this.handlers[event] = cb; return this }
-    connect() {
+    connect(port: number) {
+      state.connectCalls.push(port)
       if (state.portOpen) this.handlers.connect?.()
       else this.handlers.error?.(new Error('ECONNREFUSED'))
     }
@@ -141,6 +144,12 @@ vi.mock('../utils/mainErrorCopy', () => ({
 
 vi.mock('../utils/mainLocaleRuntime', () => ({ runtimeMainLocale: () => 'zh' }))
 
+vi.mock('../utils/appState', () => ({
+  appState: {
+    hasShutdownStarted: () => state.shutdownStarted
+  }
+}))
+
 type Manager = import('./Aria2ProcessManager').Aria2ProcessManager
 
 async function loadManager(config: Record<string, unknown> = {}): Promise<Manager> {
@@ -169,6 +178,8 @@ function resetState(): void {
   state.spawnSyncCalls = []
   state.chmodCalls = []
   state.configManagers = []
+  state.shutdownStarted = false
+  state.connectCalls = []
   state.logs = { debug: [], info: [], warn: [], error: [] }
 }
 
@@ -564,6 +575,82 @@ describe('停止引擎', () => {
   })
 })
 
+describe('优雅关闭使用进程启动时的 RPC 配置', () => {
+  it('改端口/密钥后 stop 仍按进程启动时的端口与密钥调用优雅关闭钩子', async () => {
+    state.portOpen = true
+    state.configValues = { 'rpc-secret': 'old-secret' }
+    const manager = await loadManager({ port: 6800 })
+    await manager.start()
+    // 用户在设置里改了端口与密钥：内存配置与配置文件都已是新值，
+    // 但旧进程还在 6800 上、只认旧密钥（要等 1.5 秒后的自动重启才换掉）
+    manager.updateConfig({ port: 7100, secret: 'new-secret' })
+    expect(manager.getConfig().port).toBe(7100)
+    expect(manager.getRunningRpc()).toEqual({ port: 6800, secret: 'old-secret' })
+
+    const hook = vi.fn(async () => { state.children[0].exitWith(0) })
+    manager.setGracefulShutdown(hook)
+    expect(await manager.stop()).toBe(true)
+    expect(hook).toHaveBeenCalledWith({ port: 6800, secret: 'old-secret' })
+    expect(state.children[0].kill).not.toHaveBeenCalled()
+    expect(manager.getRunningRpc()).toBeNull()
+  })
+
+  it('进程退出后 getRunningRpc 返回 null', async () => {
+    state.portOpen = true
+    const manager = await loadManager({ port: 7100 })
+    await manager.start()
+    expect(manager.getRunningRpc()).toEqual({ port: 7100, secret: '' })
+    state.children[0].exitWith(1)
+    expect(manager.getRunningRpc()).toBeNull()
+  })
+
+  it('改端口后重启会先等旧端口释放，再等新端口释放', async () => {
+    state.portOpen = true
+    const manager = await loadManager({ port: 6800 })
+    await manager.start()
+    manager.updateConfig({ port: 7100 })
+    manager.setGracefulShutdown(async () => { state.children[0].exitWith(0) })
+    state.connectCalls = []
+
+    const pending = manager.restart()
+    await flush()
+    // 旧进程已停：端口释放探测期间两个端口都已空闲
+    state.portOpen = false
+    await vi.advanceTimersByTimeAsync(700)
+    // 新进程启动前 RPC 端口重新可用
+    state.portOpen = true
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(await pending).toBe(true)
+    expect(state.connectCalls.slice(0, 2)).toEqual([6800, 7100])
+  })
+})
+
+describe('应用退出期间不再拉起引擎', () => {
+  it('退出流程已开始后 start 直接返回 false，不 spawn', async () => {
+    state.portOpen = true
+    state.shutdownStarted = true
+    const manager = await loadManager()
+    expect(await manager.start()).toBe(false)
+    expect(state.spawnCalls).toHaveLength(0)
+  })
+
+  it('重启过程中应用开始退出：旧进程关掉后不再 start', async () => {
+    state.portOpen = true
+    const manager = await loadManager()
+    await manager.start()
+    // 模拟 stop 的 await 窗口内应用开始退出（退出流程自己也会 stop 引擎）
+    manager.setGracefulShutdown(async () => {
+      state.shutdownStarted = true
+      state.children[0].exitWith(0)
+    })
+    const pending = manager.restart()
+    await vi.advanceTimersByTimeAsync(20000)
+    await flush()
+    expect(await pending).toBe(false)
+    expect(state.spawnCalls).toHaveLength(1)
+  })
+})
+
 describe('killIfRunning 与 getProcessInfo', () => {
   it('有存活进程时发 SIGTERM', async () => {
     state.portOpen = true
@@ -706,6 +793,20 @@ describe('全局选项落盘的白名单', () => {
       'max-overall-download-limit': '1048576'
     })
     expect(state.configManagers[0].setMultipleConfigs).toHaveBeenCalledWith({ 'max-overall-download-limit': '1048576' })
+  })
+
+  it('值里含换行/回车等控制字符时整体拒绝写入（防止注入任意配置行）', async () => {
+    const manager = await loadManager()
+    const save = () => manager.saveGlobalOptionsToConfig({
+      'max-tries': '5',
+      'bt-tracker': 'udp://a.example:1/announce\non-download-complete=calc.exe'
+    })
+    expect(save).toThrow(/bt-tracker/)
+    // 一项都不写：既不进内存态，也不落盘
+    const configManager = state.configManagers[0]
+    expect(configManager.setMultipleConfigs).not.toHaveBeenCalled()
+    expect(configManager.commentConfigValue).not.toHaveBeenCalled()
+    expect(configManager.flushSave).not.toHaveBeenCalled()
   })
 
   it('拒绝 NaN 与非有限数字', async () => {

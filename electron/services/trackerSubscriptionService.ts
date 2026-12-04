@@ -31,6 +31,9 @@ const FETCH_TIMEOUT_MS = 20000
 /** 自动跟随的重定向次数上限 */
 const MAX_REDIRECTS = 3
 
+/** 响应体大小上限：tracker 列表正常只有几十 KB，失控的源不能无限占用内存（与 RSS 订阅同口径） */
+const MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+
 /** 默认自定义来源 */
 const DEFAULT_CUSTOM_SOURCES = [
   'https://cdn.jsdelivr.net/gh/ngosang/trackerslist/trackers_best.txt',
@@ -265,7 +268,15 @@ export class TrackerSubscriptionService {
             fail(new Error('Too many redirects'))
             return
           }
-          const nextUrl = new URL(res.headers.location, url).toString()
+          let nextUrl: string
+          try {
+            nextUrl = new URL(res.headers.location, url).toString()
+          } catch {
+            // 畸形的 Location 会让 URL 构造抛错；响应回调是异步触发的，不接住就是未捕获异常，
+            // 外层 Promise 也永远不会落定（pendingUpdate 不清除，之后的手动更新全部被吞）
+            fail(new Error(`Invalid redirect URL: ${res.headers.location}`))
+            return
+          }
           this.fetchText(nextUrl, redirectCount + 1).then(resolve).catch(fail)
           return
         }
@@ -275,7 +286,17 @@ export class TrackerSubscriptionService {
           return
         }
         const chunks: Buffer[] = []
-        res.on('data', (c: Buffer) => chunks.push(c))
+        let total = 0
+        res.on('data', (c: Buffer) => {
+          total += c.length
+          if (total > MAX_RESPONSE_BYTES) {
+            // 超限立即掐断连接：继续收只会白耗带宽
+            res.destroy()
+            fail(new Error('Response too large'))
+            return
+          }
+          chunks.push(c)
+        })
         res.on('end', () => resolve(Buffer.concat(chunks).toString('utf-8')))
         res.on('error', (err) => fail(err))
       })

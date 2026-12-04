@@ -68,12 +68,13 @@ if (!fs.existsSync(aria2Exe)) {
 // 这里断言"弹窗被触发且携带了请求侧信息"，再按 pairDecision 决定允许/拒绝。
 let pairDialogInfo = null
 let pairDecision = true // 模拟用户在应用弹窗中点"允许 / 拒绝"
+let pairChoice = 0 // 点「允许」时选的是哪个按钮：0 = 允许（不含删除），1 = 允许并可删除任务
 const fakeElectron = {
   app: { isPackaged: false, getVersion: () => '1.0.8', getPath: () => work },
   dialog: {
     showMessageBox: async (options) => {
       pairDialogInfo = options
-      return { response: pairDecision ? 0 : 1 }
+      return { response: pairDecision ? pairChoice : 2 }
     }
   }
 }
@@ -332,8 +333,8 @@ const run = async () => {
   check('配对: 无 Origin → 403', (await request(pairUrl, pairBody)).status === 403)
   check('配对: 网页来源 → 403', (await request(pairUrl, { ...pairBody, headers: { ...jsonHeaders, Origin: 'https://evil.example.com' } })).status === 403)
   const allowed = await request(pairUrl, { ...pairBody, headers: { ...jsonHeaders, Origin: extOrigin, 'X-Extension-Version': '1.4.0' } })
-  const pairedToken = allowed.json?.token
-  const pairedScopes = Array.isArray(allowed.json?.scopes) ? allowed.json.scopes : []
+  let pairedToken = allowed.json?.token
+  let pairedScopes = Array.isArray(allowed.json?.scopes) ? allowed.json.scopes : []
   check('配对: 允许 → 返回受限 token（不再下发 RPC 密钥）',
     allowed.status === 200 && allowed.json?.ok === true
       && typeof pairedToken === 'string' && /^ext_[A-Za-z0-9_-]{43}$/.test(pairedToken)
@@ -343,6 +344,19 @@ const run = async () => {
   check('配对: token 带四项 scope',
     ['download:add', 'tasks:read', 'tasks:control', 'stream:control'].every(scope => pairedScopes.includes(scope)),
     pairedScopes.join(','))
+  check('配对: 默认点「允许」时不签发 tasks:delete',
+    !pairedScopes.includes('tasks:delete') && (pairDialogInfo?.buttons ?? []).length === 3,
+    `buttons=${(pairDialogInfo?.buttons ?? []).join(' | ')}`)
+  pairChoice = 1
+  const allowedDelete = await request(pairUrl, { ...pairBody, headers: { ...jsonHeaders, Origin: extOrigin } })
+  check('配对: 点「允许并可删除任务」→ token 额外带 tasks:delete',
+    allowedDelete.status === 200 && Array.isArray(allowedDelete.json?.scopes) && allowedDelete.json.scopes.includes('tasks:delete'),
+    `scopes=${(allowedDelete.json?.scopes ?? []).join(',')}`)
+  pairChoice = 0
+  // 同一扩展重复配对会替换旧 token（旧 token 立即失效）：后面的检查继续用默认权限的新 token
+  const allowedAgain = await request(pairUrl, { ...pairBody, headers: { ...jsonHeaders, Origin: extOrigin, 'X-Extension-Version': '1.4.0' } })
+  pairedToken = allowedAgain.json?.token
+  pairedScopes = Array.isArray(allowedAgain.json?.scopes) ? allowedAgain.json.scopes : []
   check('配对: 确认框展示扩展名称/ID/来源',
     pairDialogInfo !== null
       && String(pairDialogInfo.detail || '').includes('abcdefghijklmnopabcdefghijklmnop')

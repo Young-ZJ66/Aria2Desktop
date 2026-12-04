@@ -553,18 +553,24 @@ describe('下载过程中的边界', () => {
     expect(fsReal.readFileSync(filePath, 'utf-8')).toBe(INSTALLER_CONTENT)
   })
 
-  it('206 起点与本地不一致时截断重下', async () => {
+  it('206 起点与本地不一致时丢弃半截文件、不带 Range 从头重下一次', async () => {
     const filePath = path.join(h.state.tempDir, 'resume-mismatch.download')
     fsReal.writeFileSync(filePath, 'partial')
     h.state.plans = [
+      // 远端文件已变：对 bytes=7- 的续传请求回了一个从 0 开始的 206，内容不能当成完整安装包
       { kind: 'response', statusCode: 206, headers: { 'content-range': 'bytes 0-9/10', 'content-length': '10' }, chunks: ['0123456789'] },
-      bodyPlan(sha256Of('0123456789'))
+      bodyPlan(INSTALLER_CONTENT, { 'content-length': String(Buffer.byteLength(INSTALLER_CONTENT)) }),
+      bodyPlan(sha256Of(INSTALLER_CONTENT))
     ]
     const { UpdateController } = await loadController()
     const controller = createController(UpdateController)
-    await internals(controller).downloadWithRedirects(DOWNLOAD_URL, filePath, '1.5.0', DOWNLOAD_URL, 0)
-    expect(fsReal.readFileSync(filePath, 'utf-8')).toBe('0123456789')
-    expect(h.send).toHaveBeenCalledWith('update:status', { state: 'downloading', percent: 100, transferred: 10, total: 10 })
+    const result = await internals(controller).downloadWithRedirects(DOWNLOAD_URL, filePath, '1.5.0', DOWNLOAD_URL, 0)
+    expect(result).toEqual({})
+    expect(fsReal.readFileSync(filePath, 'utf-8')).toBe(INSTALLER_CONTENT)
+    // 第一次带 Range 续传；起点对不上后第二次不带 Range 从头下；第三次是校验文件
+    expect((h.state.requests[0] as { headers: Record<string, string> }).headers.Range).toBe('bytes=7-')
+    expect((h.state.requests[1] as { headers: Record<string, string> }).headers.Range).toBeUndefined()
+    expect(h.state.requests).toHaveLength(3)
   })
 
   it('206 起点一致时追加续传', async () => {
@@ -720,5 +726,128 @@ describe('写盘失败的收尾', () => {
       .rejects.toThrow('ENOSPC: no space left on device')
     // 第一片就报错，第二片被 failed 守卫拦下，写流只被写了一次
     expect(stream.writeCount).toBe(1)
+  })
+})
+
+describe('并发保护、异常响应与校验状态持久化', () => {
+  function download(controller: unknown): Promise<Record<string, unknown>> {
+    return (controller as { downloadUpdate: () => Promise<Record<string, unknown>> }).downloadUpdate()
+  }
+
+  /** 校验文件缺失的一整套响应：tag 重定向 + atom + 安装包正文 + .sha256 404 */
+  function plansWithoutChecksumFile(): Plan[] {
+    return [
+      tagRedirect('v1.5.0'),
+      bodyPlan(atomFor('v1.5.0', 'notes')),
+      bodyPlan(INSTALLER_CONTENT, { 'content-length': String(Buffer.byteLength(INSTALLER_CONTENT)) }),
+      { kind: 'response', statusCode: 404, chunks: [] }
+    ]
+  }
+
+  it('并发点击下载：第二次调用在首个 await 之前就被拒绝，不会重复下载', async () => {
+    h.state.plans = [
+      tagRedirect('v1.5.0'),
+      bodyPlan(atomFor('v1.5.0', 'notes')),
+      bodyPlan(INSTALLER_CONTENT, { 'content-length': String(Buffer.byteLength(INSTALLER_CONTENT)) }),
+      bodyPlan(sha256Of(INSTALLER_CONTENT))
+    ]
+    const { UpdateController } = await loadController()
+    const controller = createController(UpdateController)
+    const first = download(controller)
+    const second = await download(controller)
+    expect(second).toEqual({ success: false, error: 'Download already in progress' })
+    expect(await first).toEqual({ success: true, checksumUnavailable: undefined })
+    // 只有第一次调用发起网络请求（tag + atom + 安装包 + 校验文件）
+    expect(h.state.requests).toHaveLength(4)
+  })
+
+  it.each([204, 302, 304])('非 200/206 的响应（%i）视为下载失败，不会把响应体当成完整安装包', async (statusCode) => {
+    const filePath = path.join(h.state.tempDir, `status-${statusCode}.download`)
+    h.state.plans = [{ kind: 'response', statusCode, headers: {}, chunks: [] }]
+    const { UpdateController } = await loadController()
+    const controller = createController(UpdateController)
+    await expect(internals(controller).downloadWithRedirects(DOWNLOAD_URL, filePath, '1.5.0', DOWNLOAD_URL, 0))
+      .rejects.toThrow(`Download failed: ${statusCode}`)
+    // 直接失败：没有再去拉校验文件，也没有留下被当成「完整安装包」的半截文件
+    expect(h.state.requests).toHaveLength(1)
+    expect(fsReal.existsSync(filePath)).toBe(false)
+  })
+
+  it('不带 Range 重下后远端仍回起点不对的 206：按失败处理，不把残缺内容写成安装包', async () => {
+    const filePath = path.join(h.state.tempDir, 'resume-mismatch-twice.download')
+    fsReal.writeFileSync(filePath, 'partial')
+    h.state.plans = [
+      { kind: 'response', statusCode: 206, headers: { 'content-range': 'bytes 0-9/10', 'content-length': '10' }, chunks: ['0123456789'] },
+      { kind: 'response', statusCode: 206, headers: { 'content-range': 'bytes 3-9/10', 'content-length': '7' }, chunks: ['3456789'] }
+    ]
+    const { UpdateController } = await loadController()
+    const controller = createController(UpdateController)
+    await expect(internals(controller).downloadWithRedirects(DOWNLOAD_URL, filePath, '1.5.0', DOWNLOAD_URL, 0))
+      .rejects.toThrow('Unexpected Content-Range')
+    expect(h.state.requests).toHaveLength(2)
+    expect(fsReal.existsSync(filePath)).toBe(false)
+  })
+
+  it('校验文件缺失时把未校验状态写进 update-state.json，重启后复用与检查都带回该标记', async () => {
+    h.state.plans = plansWithoutChecksumFile()
+    let { UpdateController } = await loadController()
+    let controller = createController(UpdateController)
+    expect(await download(controller)).toEqual({ success: true, checksumUnavailable: true })
+    expect(JSON.parse(fsReal.readFileSync(statePath(), 'utf-8'))).toMatchObject({
+      downloadedPath: path.join(h.state.tempDir, INSTALLER_FILE),
+      downloadedVersion: '1.5.0',
+      checksumUnavailable: true
+    })
+    // 新下载的未校验包：downloaded 推送同样带上标记，弹窗不靠返回值也能提示
+    expect(h.send).toHaveBeenCalledWith('update:status', { state: 'downloaded', version: '1.5.0', checksumUnavailable: true })
+
+    // 模拟重启：模块重新加载、控制器重建，只剩 update-state.json 里的状态
+    ;({ UpdateController } = await loadController())
+    controller = createController(UpdateController)
+    h.state.plans = [tagRedirect('v1.5.0'), bodyPlan(atomFor('v1.5.0', 'notes'))]
+    expect(await internals(controller).checkForUpdates()).toEqual({
+      success: true,
+      hasUpdate: true,
+      version: '1.5.0',
+      notes: 'notes',
+      alreadyDownloaded: true,
+      manualDownload: false,
+      checksumUnavailable: true
+    })
+    // 检查阶段就把「待安装包没校验过」告诉渲染层，弹窗在重启后才能再次弹确认
+    expect(h.send).toHaveBeenCalledWith('update:status', { state: 'downloaded', version: '1.5.0', checksumUnavailable: true })
+    h.state.plans = [tagRedirect('v1.5.0'), bodyPlan(atomFor('v1.5.0', 'notes'))]
+    h.send.mockClear()
+    expect(await download(controller)).toEqual({ success: true, checksumUnavailable: true })
+    // 复用路径的 downloaded 推送也带标记
+    expect(h.send).toHaveBeenCalledWith('update:status', { state: 'downloaded', version: '1.5.0', checksumUnavailable: true })
+  })
+
+  it('旧版状态文件没有校验字段：按已校验处理，不误报', async () => {
+    const installer = path.join(h.state.tempDir, INSTALLER_FILE)
+    fsReal.writeFileSync(installer, INSTALLER_CONTENT)
+    fsReal.writeFileSync(statePath(), JSON.stringify({ downloadedPath: installer, downloadedVersion: '1.5.0', notes: 'legacy', savedAt: 1 }))
+    h.state.plans = [tagRedirect('v1.5.0'), bodyPlan(atomFor('v1.5.0', 'notes'))]
+    const { UpdateController } = await loadController()
+    const controller = createController(UpdateController)
+    expect(await download(controller)).toEqual({ success: true })
+    // 已校验的包：推送不带标记（也没有值为 undefined 的多余字段）
+    expect(h.send).toHaveBeenCalledWith('update:status', { state: 'downloaded', version: '1.5.0' })
+  })
+
+  it('之后下载到带校验文件的版本时，未校验标记随之清除', async () => {
+    h.state.plans = plansWithoutChecksumFile()
+    const { UpdateController } = await loadController()
+    const controller = createController(UpdateController)
+    expect(await download(controller)).toEqual({ success: true, checksumUnavailable: true })
+
+    h.state.plans = [
+      tagRedirect('v1.6.0'),
+      bodyPlan(atomFor('v1.6.0', 'notes')),
+      bodyPlan(INSTALLER_CONTENT, { 'content-length': String(Buffer.byteLength(INSTALLER_CONTENT)) }),
+      bodyPlan(sha256Of(INSTALLER_CONTENT))
+    ]
+    expect(await download(controller)).toEqual({ success: true, checksumUnavailable: undefined })
+    expect(JSON.parse(fsReal.readFileSync(statePath(), 'utf-8'))).not.toHaveProperty('checksumUnavailable')
   })
 })

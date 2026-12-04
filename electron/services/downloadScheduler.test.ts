@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 vi.mock('../utils/logger', () => ({
   createLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() })
 }))
+vi.mock('electron', () => ({ app: { getPath: () => '' } }))
 vi.mock('../utils/aria2Rpc', () => ({ callAria2Rpc: vi.fn().mockResolvedValue({}) }))
 vi.mock('../utils/settingsAccessor', () => ({ getSettingsFresh: vi.fn() }))
 vi.mock('../utils/activeRpcConfig', () => ({
@@ -214,7 +215,7 @@ describe('DownloadScheduler 定时下载', () => {
     expect(mockedRpc).not.toHaveBeenCalled()
   })
 
-  it('reapply() 清空记忆后按当前状态重新对齐（引擎重启会拉起被暂停的任务）', async () => {
+  it('reapply() 清空记忆后按当前状态重新对齐（引擎重启后重新区分暂停归属）', async () => {
     mockedSettings.mockReturnValue(settingsWith([RULE]))
     const scheduler = new DownloadScheduler()
     scheduler.check()

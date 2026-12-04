@@ -143,12 +143,21 @@ describe('uiStore 页内浮层状态', () => {
       version: '1.5.0',
       notes: '修复若干问题',
       state: 'downloaded',
-      manualDownload: true
+      manualDownload: true,
+      checksumUnavailable: true
     })
 
     expect(ui.updateDialogState).toBe('downloaded')
     expect(ui.updateNotes).toBe('修复若干问题')
     expect(ui.updateManualDownload).toBe(true)
+    expect(ui.updateChecksumUnavailable).toBe(true)
+  })
+
+  it('更新弹窗：不带未校验标记重新打开时清掉上一次的「未校验」状态', () => {
+    const ui = useUiStore()
+    ui.openUpdateDialog({ version: '1.5.0', state: 'downloaded', checksumUnavailable: true })
+    ui.openUpdateDialog({ version: '1.5.1' })
+    expect(ui.updateChecksumUnavailable).toBe(false)
   })
 
   it('关闭更新弹窗只隐藏，不清掉版本信息', () => {

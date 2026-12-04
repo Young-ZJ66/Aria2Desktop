@@ -36,6 +36,8 @@ export const useUiStore = defineStore('ui', () => {
   const updatePercent = ref(0)
   /** 该平台不支持应用内安装（macOS/Linux）：弹窗改为引导用户去 Release 页下载 */
   const updateManualDownload = ref(false)
+  /** 当前安装包未通过 SHA-256 校验（复用存量 Release 无校验文件）：弹窗打开时展示警示，安装前二次确认 */
+  const updateChecksumUnavailable = ref(false)
 
   function openNewTask() {
     showNewTask.value = true
@@ -103,11 +105,12 @@ export const useUiStore = defineStore('ui', () => {
   }
 
   /** 打开更新弹窗（已知新版本时），initialState 用于跳过已完成的下载环节 */
-  function openUpdateDialog(options: { version: string; notes?: string; state?: UpdateDialogState; manualDownload?: boolean }) {
+  function openUpdateDialog(options: { version: string; notes?: string; state?: UpdateDialogState; manualDownload?: boolean; checksumUnavailable?: boolean }) {
     updateVersion.value = options.version
     updateNotes.value = options.notes || ''
     updateDialogState.value = options.state || 'prompt'
     updateManualDownload.value = options.manualDownload === true
+    updateChecksumUnavailable.value = options.checksumUnavailable === true
     updatePercent.value = 0
     showUpdateDialog.value = true
   }
@@ -131,6 +134,7 @@ export const useUiStore = defineStore('ui', () => {
     updateNotes,
     updatePercent,
     updateManualDownload,
+    updateChecksumUnavailable,
     openNewTask,
     openNewTaskWithUrl,
     openNewTaskWithFile,

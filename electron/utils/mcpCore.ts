@@ -155,7 +155,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     name: 'remove_task',
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     description:
-      'Remove a download task and its aria2 result entry. Downloaded files are NOT deleted. Use list_tasks to obtain gids.',
+      'Remove a download task and its aria2 result entry. Downloaded files are NOT deleted. Use list_tasks to obtain gids. Requires the tasks:delete scope.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -303,7 +303,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     name: 'purge_download_result',
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     description:
-      'Remove one stopped task result entry without deleting any downloaded file. Requires confirm=true.',
+      'Remove one stopped task result entry without deleting any downloaded file. Requires confirm=true and the tasks:delete scope.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -327,8 +327,12 @@ export const MCP_TOOLS: McpToolDefinition[] = [
  * 为什么按工具而不是整个 /api/mcp 端点：端点级只给一个 scope 时，只读客户端
  * 也会拿到能删任务的能力；反过来只给 tasks:read 又会让 add_download 失败。
  * 这里按工具声明，handleMcp 在 tools/call 前逐项校验。
+ *
+ * 删除类工具（remove_task / purge_download_result）要求 tasks:delete 而不是 tasks:control：
+ * 默认配对令牌不含 tasks:delete（见 DEFAULT_EXTENSION_TOKEN_SCOPES），若退化到 tasks:control，
+ * "默认不签发删除权限"的最小权限设计就被整个 MCP 端点绕过了。
  */
-export const MCP_TOOL_SCOPES: Record<string, 'download:add' | 'tasks:read' | 'tasks:control'> = {
+export const MCP_TOOL_SCOPES: Record<string, 'download:add' | 'tasks:read' | 'tasks:control' | 'tasks:delete'> = {
   add_download: 'download:add',
   resolve_and_download: 'download:add',
   list_tasks: 'tasks:read',
@@ -338,7 +342,7 @@ export const MCP_TOOL_SCOPES: Record<string, 'download:add' | 'tasks:read' | 'ta
   diagnose_task: 'tasks:read',
   pause_task: 'tasks:control',
   resume_task: 'tasks:control',
-  remove_task: 'tasks:control',
+  remove_task: 'tasks:delete',
   pause_all: 'tasks:control',
   resume_all: 'tasks:control',
   set_speed_limit: 'tasks:control',
@@ -352,7 +356,7 @@ export const MCP_TOOL_SCOPES: Record<string, 'download:add' | 'tasks:read' | 'ta
   set_task_speed_limit: 'tasks:control',
   set_max_concurrent: 'tasks:control',
   get_global_options: 'tasks:read',
-  purge_download_result: 'tasks:control',
+  purge_download_result: 'tasks:delete',
   save_session: 'tasks:control'
 }
 

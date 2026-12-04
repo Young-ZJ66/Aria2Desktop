@@ -49,6 +49,16 @@ function openFallbackDb(legacy?: string) {
 }
 
 describe('JSON 回退后端', () => {
+  it('getOne 在 JSON 回退后端按 gid 读单条记录', () => {
+    const db = openFallbackDb(legacyPath)
+
+    expect(db.saveOne('a', makeTask('a', 1))).toEqual({ success: true })
+
+    expect(db.getOne('a')).toMatchObject({ gid: 'a' })
+    expect(db.getOne('missing')).toBeNull()
+    db.close()
+  })
+
   it('数据库不可用时 enabled 为 false，且 getStats 报告 json 后端', () => {
     const db = openFallbackDb(legacyPath)
 

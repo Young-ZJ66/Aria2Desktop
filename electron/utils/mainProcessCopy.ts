@@ -45,6 +45,10 @@ export interface ExtensionPairingCopy {
   title: string
   message: string
   allow: string
+  /** 「允许并额外授予删除权限」按钮 */
+  allowWithDelete: string
+  /** 说明「允许并可删除任务」额外授予什么、风险是什么 */
+  deleteHint: string
   deny: string
   labelName: string
   labelExtensionId: string
@@ -61,7 +65,9 @@ const EXTENSION_PAIRING: Record<MainLocale, ExtensionPairingCopy> = {
   zh: {
     title: '浏览器扩展请求配对',
     message: '是否允许该浏览器扩展连接 Aria2 Desktop？',
-    allow: '允许',
+    allow: '允许（不含删除）',
+    allowWithDelete: '允许并可删除任务',
+    deleteHint: '选择「允许并可删除任务」会额外授予：从队列移除任务（已下载的文件会保留，但任务进度会丢失）。',
     deny: '拒绝',
     labelName: '扩展名称',
     labelExtensionId: '扩展 ID',
@@ -74,7 +80,9 @@ const EXTENSION_PAIRING: Record<MainLocale, ExtensionPairingCopy> = {
   en: {
     title: 'Browser extension pairing request',
     message: 'Allow this browser extension to connect to Aria2 Desktop?',
-    allow: 'Allow',
+    allow: 'Allow (no delete)',
+    allowWithDelete: 'Allow + remove tasks',
+    deleteHint: 'Choose "Allow + remove tasks" to also grant: remove tasks from the queue (downloaded files are kept, but the task progress is lost).',
     deny: 'Deny',
     labelName: 'Extension name',
     labelExtensionId: 'Extension ID',

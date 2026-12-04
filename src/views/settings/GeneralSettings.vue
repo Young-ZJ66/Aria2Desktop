@@ -341,6 +341,10 @@ onMounted(async () => {
         return
       }
       updateState.value = status.state
+      if (status.state === 'downloaded') {
+        // 记下安装包是否未校验：之后从设置页重新打开弹窗时也要带上同样的警示
+        uiStore.updateChecksumUnavailable = status.checksumUnavailable === true
+      }
       updateVersion.value = status.version ?? ''
       if (typeof status.percent === 'number') {
         updatePercent.value = status.percent
@@ -562,7 +566,9 @@ async function checkForUpdates() {
         version: result.version || '',
         notes: result.notes,
         state: result.alreadyDownloaded ? 'downloaded' : 'prompt',
-        manualDownload: result.manualDownload
+        manualDownload: result.manualDownload,
+        // 复用上次下载的包时，未校验标记只在返回值里（downloaded 推送早于弹窗挂载）
+        checksumUnavailable: result.checksumUnavailable === true
       })
     } else {
       // 无新版本或网络错误：统一静默提示已是最新版本
@@ -576,22 +582,23 @@ async function checkForUpdates() {
   }
 }
 
-// 更新动作：下载完成后按钮变为"重启更新"
+// 更新动作：下载完成后按钮变为「重启更新」
 function handleUpdateAction() {
   if (updateState.value === 'downloaded') {
-    restartAndInstall()
+    // 交给更新弹窗处理：未校验的安装包要在弹窗里二次确认；主进程中止安装
+    // （如 RPC 端口被别的进程占着）时也要把原因显示出来，而不是在这里直接拉起安装程序
+    uiStore.openUpdateDialog({
+      version: uiStore.updateVersion,
+      notes: uiStore.updateNotes,
+      state: 'downloaded',
+      manualDownload: uiStore.updateManualDownload,
+      checksumUnavailable: uiStore.updateChecksumUnavailable
+    })
   } else {
     checkForUpdates()
   }
 }
 
-// 重启更新：启动安装程序并退出应用
-async function restartAndInstall() {
-  const result = await window.electronAPI?.restartAndInstall?.()
-  if (result && !result.success) {
-    message.error(t('generalSettings.updateError', { error: result.error || t('settings.unknownError') }))
-  }
-}
 </script>
 
 <style scoped>

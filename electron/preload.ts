@@ -10,6 +10,9 @@ const electronAPI = {
   getAppVersion: () => ipcRenderer.invoke('get-app-version'),
   // 浏览器扩展最近一次连接（设置页提示"扩展是旧版吗"用）
   getExtensionStatus: () => ipcRenderer.invoke('get-extension-status'),
+  // 已配对扩展列表 / 撤销某扩展的全部配对凭据（设置页「浏览器扩展」卡片）
+  listPairedExtensions: () => ipcRenderer.invoke('extension-list-paired'),
+  revokePairedExtension: (extensionId: string) => ipcRenderer.invoke('extension-revoke', extensionId),
   exportTaskTorrent: (gid: string) => ipcRenderer.invoke('export-task-torrent', gid),
   webConsoleStatus: () => ipcRenderer.invoke('web-console-status'),
   lookupPeerLocations: (ips: string[]) => ipcRenderer.invoke('lookup-peer-locations', ips),
@@ -28,7 +31,7 @@ const electronAPI = {
 
   // 文件系统操作
   showItemInFolder: (path: string, taskDir?: string) => ipcRenderer.invoke('show-item-in-folder', path, taskDir),
-  openPath: (path: string) => ipcRenderer.invoke('open-path', path),
+  openTaskDir: (gid: string) => ipcRenderer.invoke('open-task-dir', gid),
   openInExplorer: (path: string, taskDir?: string) => ipcRenderer.invoke('open-in-explorer', path, taskDir),
   openFile: (path: string, taskDir?: string) => ipcRenderer.invoke('open-file', path, taskDir),
   deleteFiles: (paths: string[], taskDir?: string) => ipcRenderer.invoke('delete-files', paths, taskDir),

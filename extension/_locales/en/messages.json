@@ -252,13 +252,16 @@
     "message": "One-click pairing"
   },
   "pairHint": {
-    "message": "Click, then press Allow in the app — the secret fills automatically"
+    "message": "Click, then press Allow in the app — the secret fills automatically. Choose Allow + remove tasks if the extension should remove tasks"
   },
   "pairingWaiting": {
     "message": "Press Allow in the App dialog"
   },
   "pairingSuccess": {
     "message": "Paired — secret saved"
+  },
+  "pairingSuccessDelete": {
+    "message": "Paired — secret saved (task removal granted)"
   },
   "pairingDenied": {
     "message": "Denied in the app"
@@ -408,6 +411,9 @@
   },
   "pairingDoneDesc": {
     "message": "Extension connected to Aria2 Desktop — you can send downloads now"
+  },
+  "pairingDoneDescDelete": {
+    "message": "Extension connected to Aria2 Desktop (task removal granted) — you can send downloads now"
   },
   "tabGrab": {
     "message": "Grab links"
@@ -688,7 +694,7 @@
     "message": "Re-pair"
   },
   "errInsufficientScope": {
-    "message": "This extension lacks the required permission. Please pair again."
+    "message": "This extension lacks the required permission: removing tasks must be allowed when pairing. Click Re-pair and choose the Allow + remove tasks option."
   },
   "errAppUnavailable": {
     "message": "Cannot reach Aria2 Desktop. Make sure the app is running."

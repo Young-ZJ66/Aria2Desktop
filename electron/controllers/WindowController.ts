@@ -413,8 +413,11 @@ export class WindowController {
           buttons: [copy.restart, copy.close]
         }).then((result) => {
           if (result.response === 0) {
+            // 走 app.quit() 而不是 app.exit(0)：exit 不触发 before-quit，下载引擎不会被优雅关闭——
+            // 在 Windows 上等于强杀 aria2，会话来不及保存，重启后未完成任务丢失进度。
+            // quit() 会先跑 before-quit 里的优雅关闭（保存会话 → shutdown → 等待进程退出）。
             app.relaunch()
-            app.exit(0)
+            app.quit()
           }
         })
       }

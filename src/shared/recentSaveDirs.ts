@@ -8,9 +8,16 @@
 
 export const RECENT_SAVE_DIRS_MAX = 8
 
-/** 比较用归一化：反斜杠→正斜杠、去尾部斜杠、小写（Windows 盘符/路径不区分大小写） */
+/**
+ * 比较用归一化：反斜杠→正斜杠、去尾部斜杠。
+ *
+ * 只有 Windows 形态的路径（盘符 X:/ 或 UNC //server/share）才不区分大小写；
+ * 类 Unix 路径一律按原样比较——早先对所有路径 toLowerCase()，Linux/macOS 上
+ * /home/Alice 与 /home/alice 这两个不同的目录会被合并成一条。
+ */
 function normalizeForCompare(dir: string): string {
-  return dir.replace(/\\+/g, '/').replace(/\/+$/, '').toLowerCase()
+  const unified = dir.replace(/\\+/g, '/').replace(/\/+$/, '')
+  return /^[a-zA-Z]:/.test(unified) || unified.startsWith('//') ? unified.toLowerCase() : unified
 }
 
 /**

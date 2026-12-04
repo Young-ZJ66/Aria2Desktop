@@ -62,6 +62,37 @@ function ruleMatches(rule: CompletionRule, status: Aria2TaskStatus, succeeded: b
   return true
 }
 
+/**
+ * 目标已存在时加 " (n)" 序号：绝不覆盖用户已有文件。move 与 rename 共用这一条规则——
+ * fs.rename 在各平台都会直接覆盖同名文件，重命名前必须先让位。
+ */
+function withCollisionSuffix(destination: string): string {
+  if (!fs.existsSync(destination)) return destination
+  const ext = path.extname(destination)
+  const base = destination.slice(0, destination.length - ext.length)
+  let index = 1
+  while (fs.existsSync(`${base} (${index})${ext}`)) index += 1
+  return `${base} (${index})${ext}`
+}
+
+/** 当前平台的大小写不敏感文件系统（Windows / macOS 默认）：只差大小写的两个路径指向同一个文件 */
+const CASE_INSENSITIVE_FS = process.platform === 'win32' || process.platform === 'darwin'
+
+/**
+ * 把 status.files 里指向 from 的那一项改成 to。
+ * 改名之后，同一规则里的后续动作（移动/解压/打开/webhook）与后续规则看到的都必须是新路径；
+ * 早先它们拿的是改名前拍下的文件列表，改名后全部指向一个已不存在的文件。
+ */
+function retargetFile(status: Aria2TaskStatus, from: string, to: string): void {
+  const files = status.files || []
+  for (let index = 0; index < files.length; index += 1) {
+    const entry = files[index]!
+    const raw = String(entry.path || '')
+    const resolved = raw === '' ? '' : (path.isAbsolute(raw) ? raw : path.join(status.dir || '', raw))
+    if (resolved === from) status.files![index] = { ...entry, path: to }
+  }
+}
+
 async function moveFile(source: string, targetDir: string, taskDir: string): Promise<string | null> {
   try {
     const stat = await fs.promises.stat(source)
@@ -69,16 +100,8 @@ async function moveFile(source: string, targetDir: string, taskDir: string): Pro
     await fs.promises.mkdir(targetDir, { recursive: true })
     const relative = path.isAbsolute(taskDir) ? path.relative(taskDir, source) : path.basename(source)
     const safeRelative = relative.startsWith('..') || path.isAbsolute(relative) ? path.basename(source) : relative
-    let destination = path.join(targetDir, safeRelative)
+    const destination = withCollisionSuffix(path.join(targetDir, safeRelative))
     await fs.promises.mkdir(path.dirname(destination), { recursive: true })
-    // 目标已存在时加序号，绝不覆盖用户已有文件
-    if (fs.existsSync(destination)) {
-      const ext = path.extname(destination)
-      const base = destination.slice(0, destination.length - ext.length)
-      let index = 1
-      while (fs.existsSync(`${base} (${index})${ext}`)) index += 1
-      destination = `${base} (${index})${ext}`
-    }
     try {
       await fs.promises.rename(source, destination)
     } catch (error) {
@@ -118,8 +141,15 @@ async function executeAction(action: CompletionRuleAction, status: Aria2TaskStat
       .replace(/\{ext\}/g, hasExtToken ? ext : ext.replace(/^\./, ''))
       .replace(/\{date\}/g, date)
       .replace(/[\\/:*?"<>|]/g, '_')
-    const destination = path.join(path.dirname(file), `${nextBase || base}${hasExtToken ? '' : ext}`)
-    if (destination !== file) await fs.promises.rename(file, destination)
+    const requested = path.join(path.dirname(file), `${nextBase || base}${hasExtToken ? '' : ext}`)
+    // 在大小写不敏感的文件系统上，"只改大小写"要么就是原文件本身、要么会被下面的冲突检查
+    // 误判成"目标已存在"而多出一个 " (1)"：这类改名没有实际意义，直接跳过
+    const sameName = CASE_INSENSITIVE_FS ? requested.toLowerCase() === file.toLowerCase() : requested === file
+    if (sameName) return
+    // rename 会直接覆盖同名文件：目标名已被占用时加序号，与 move 的"绝不覆盖"保持一致
+    const destination = withCollisionSuffix(requested)
+    await fs.promises.rename(file, destination)
+    retargetFile(status, file, destination)
     return
   }
   if (action.type === 'open') {

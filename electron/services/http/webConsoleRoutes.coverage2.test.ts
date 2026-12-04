@@ -48,6 +48,7 @@ function makeHost(overrides: Record<string, unknown> = {}) {
   const host = {
     presentedCredential: vi.fn(() => ({ token: MASTER, sessionId: null })),
     isAllowedHostHeader: vi.fn(() => true),
+    forwardedHostHeader: vi.fn(() => null),
     handleSession: vi.fn(async () => true),
     touchToken: vi.fn(),
     rateLimit: vi.fn(() => 0),

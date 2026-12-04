@@ -242,7 +242,7 @@ const extensionApiServer = new ExtensionApiServer({
   getAppVersion: () => app.getVersion(),
   getEngineProcessInfo: () => aria2Controller.getProcessInfo(),
   // 配对确认：无 GUI / 内置对话框不可用时的兜底（回车/Esc 一律视为拒绝——放行必须是有意识的点击）。
-  // 正常路径由服务内的 showPairingDialog(info, scopes) 展示净化后的扩展名称/ID/来源与实际 scope；
+  // 正常路径由服务内的 showPairingGrantDialog(info) 展示净化后的扩展名称/ID/来源与实际 scope；
   // 这里保持固定提示语，不携带请求侧数据。
   confirmPairing: async () => {
     const choice = await dialog.showMessageBox({
@@ -253,8 +253,8 @@ const extensionApiServer = new ExtensionApiServer({
       cancelId: 1,
       message: '浏览器扩展请求与 Aria2 Desktop 配对\nA browser extension requests pairing',
       detail:
-        '允许后，该扩展将获得受限访问令牌（默认不含删除权限），可直接发送下载。\n' +
-        'Allowing grants the extension a restricted access token (no delete permission by default).\n\n' +
+        '允许后，该扩展将获得受限访问令牌（不含删除权限），可直接发送下载。\n' +
+        'Allowing grants the extension a restricted access token (no delete permission).\n\n' +
         '仅在你刚刚安装扩展时允许；不明来历请拒绝。\n' +
         'Only allow this while installing your own extension — deny unknown requests.'
     })
@@ -270,6 +270,9 @@ const extensionApiServer = new ExtensionApiServer({
 // 设置页要显示"扩展是旧版吗"：把最近一次扩展连接注入 IPC。
 // 服务在本控制器之后才构造，所以用注入而不是构造参数（见 attachExtensionStatusProvider）
 ipcController.attachExtensionStatusProvider(() => extensionApiServer.getExtensionConnection())
+
+// 设置页「浏览器扩展」卡片：列出已配对扩展并撤销（此前配对令牌只能由扩展自己解除）
+ipcController.attachExtensionApiServerProvider(() => extensionApiServer)
 
 // 创建 AppLifecycle 协调器
 const appLifecycle = new AppLifecycle(
@@ -385,6 +388,23 @@ function flushPendingUrls(): void {
 
 windowController.setOnRendererReady(flushPendingUrls)
 
+/**
+ * 把主窗口带到前台；窗口已不存在（被销毁）时先重建。
+ *
+ * show() 只对现存的窗口有效。进程还在、窗口已经没了的时候（例如托盘不可用期间窗口被关掉，
+ * 或托盘异常消失后关窗），单纯 show() 什么也不会发生——用户再次启动应用，看到的却是"没有任何反应"，
+ * 进程作为无界面的残留继续占着 RPC 端口。--headless 与退出流程中不建窗（与 activate 的处理一致）。
+ */
+function showOrCreateMainWindow(): void {
+  const mainWindow = windowController.getMainWindow()
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    windowController.show()
+    return
+  }
+  if (process.argv.includes('--headless') || appState.hasShutdownStarted()) return
+  windowController.createWindow()
+}
+
 if (!gotTheLock) {
   app.quit()
 } else {
@@ -401,7 +421,7 @@ if (!gotTheLock) {
   // macOS: 系统文件关联通过 open-file 事件传入文件路径
   app.on('open-file', (event, filePath) => {
     event.preventDefault()
-    windowController.show()
+    showOrCreateMainWindow()
     void queueTaskFileFromPath(filePath)
   })
 
@@ -409,14 +429,14 @@ if (!gotTheLock) {
   app.on('open-url', (event, url) => {
     event.preventDefault()
     if (url && url.startsWith('magnet:')) {
-      windowController.show()
+      showOrCreateMainWindow()
       // 渲染层未就绪时由 sendPendingUrl 入队，app-ready 后补投
       sendPendingUrl(url)
     }
   })
 
   app.on('second-instance', (_event, argv) => {
-    windowController.show()
+    showOrCreateMainWindow()
     // Windows: 从 second-instance 的 argv 中提取协议链接
     const pendingUrl = extractPendingUrl(argv)
     if (pendingUrl) {
@@ -439,6 +459,11 @@ if (!gotTheLock) {
       watchFolderService.registerIpcHandlers()
       // 注册 Webhook 投递队列的 IPC（设置页"Webhook 投递队列"面板使用）
       webhookDispatchService.registerIpcHandlers()
+      // 清扫上次异常退出遗留的流媒体临时目录与 yt-dlp 标记文件（首条流媒体下载前还会再扫一次）。
+      // 动态引入：该模块不参与启动流程，清扫失败只记日志，不影响初始化。
+      void import('./services/streamDownloadService')
+        .then((module) => module.sweepStaleStreamTempFiles())
+        .catch((error) => logger.warn('[Main] 清扫流媒体临时文件失败:', error))
       // 通过 AppLifecycle 初始化所有子系统
       await appLifecycle.initialize()
       // App 就绪后启动 Tracker 每日订阅（含开机补拉 + 定时更新）
@@ -487,9 +512,13 @@ if (!gotTheLock) {
     const minimizeToTray = settings.minimizeToTray !== false
     const platform = process.platform
 
-    logger.info('所有窗口已关闭', { minimizeToTray, platform })
+    // 设置里开着"最小化到托盘"不等于托盘真的存在：托盘创建失败时关窗拦截会放行销毁，这里若仍按设置
+    // 留在后台，进程就再没有任何界面入口（没有托盘图标、没有任务栏窗口），只能从任务管理器结束。
+    // 所以驻留后台的前提是托盘确实可用；macOS 习惯上关窗不退出，保持不变。
+    const trayAlive = trayController.getTray() !== null
+    logger.info('所有窗口已关闭', { minimizeToTray, trayAlive, platform })
 
-    if (platform === 'darwin' || minimizeToTray) {
+    if (platform === 'darwin' || (minimizeToTray && trayAlive)) {
       return
     }
     app.quit()

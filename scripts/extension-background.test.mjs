@@ -119,6 +119,8 @@ function loadBackground(overrides = {}) {
     AbortSignal,
     DOMException: globalThis.DOMException,
     TextDecoder,
+    // 批量项的幂等 requestId 用 Web Crypto 生成（SW 里是全局对象，vm 上下文需要显式注入）
+    crypto: globalThis.crypto,
     fetch: (...args) => state.fetchImpl(...args)
   }
   vm.createContext(sandbox)
@@ -200,8 +202,10 @@ describe('扩展批量发送的并发与超时（D-08）', () => {
     expect(stored.items.every((item) => item.status === 'done')).toBe(true)
   })
 
-  it('单条超过 5 秒判失败，不拖住整批', async () => {
+  it('单条超时对齐 App 侧最坏耗时：20 s 内仍在发送，超时项判失败且不拖住整批', async () => {
     // 注意：App 建任务走的是 POST /api/add，目标地址在 body 里而不是 fetch 的第一个参数
+    // App 侧最坏耗时 = 文件名探测 6 s + aria2 RPC 5 s > 旧的 5 s 批量超时，
+    // 旧实现会在任务其实已建好时把该项标成失败，用户重点一次就重复建任务
     const bg = loadBackground({
       fetchImpl: (_url, init) => String(init?.body || '').includes('slow.zip')
         ? new Promise(() => {})
@@ -209,7 +213,9 @@ describe('扩展批量发送的并发与超时（D-08）', () => {
     })
     await vi.advanceTimersByTimeAsync(0)
     const pending = bg.send({ action: 'sendGrabbedLinks', links: ['https://example.com/slow.zip', 'https://example.com/fast.zip'] })
-    await vi.advanceTimersByTimeAsync(6000)
+    await vi.advanceTimersByTimeAsync(19000)
+    expect(bg.state.session.get('batchQueue').items.map(item => item.status)).toEqual(['sending', 'done'])
+    await vi.advanceTimersByTimeAsync(21000)
     const summary = await pending
     expect(summary.sent).toBe(1)
     expect(summary.failed).toBe(1)
@@ -217,11 +223,133 @@ describe('扩展批量发送的并发与超时（D-08）', () => {
     expect(summary.errors).toEqual(['errTimeout'])
   })
 
+  it('批量项携带 requestId 发给 /api/add（App 侧据此去重）', async () => {
+    const bodies = []
+    const bg = loadBackground({
+      fetchImpl: async (_url, init) => {
+        bodies.push(JSON.parse(String(init?.body || '{}')))
+        return { status: 200, ok: true, json: async () => ({ ok: true, gid: 'g' }) }
+      }
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    await bg.send({ action: 'sendGrabbedLinks', links: ['https://example.com/a.zip', 'https://example.com/b.zip'] })
+    expect(bodies).toHaveLength(2)
+    for (const body of bodies) expect(body.requestId).toMatch(/^[0-9a-f]{16}$/)
+    expect(new Set(bodies.map(body => body.requestId)).size).toBe(2)
+    const items = bg.state.session.get('batchQueue').items
+    expect(items.map(item => item.requestId)).toEqual([bodies[0].requestId, bodies[1].requestId])
+  })
+
+  it('超时结果未知的链接重发时复用上次的 requestId（App 侧去重，不重复建任务）', async () => {
+    let slow = true
+    const requestIds = []
+    const bg = loadBackground({
+      fetchImpl: (_url, init) => {
+        requestIds.push(JSON.parse(String(init?.body || '{}')).requestId)
+        return slow && String(init?.body || '').includes('slow.zip')
+          ? new Promise(() => {})
+          : Promise.resolve({ status: 200, ok: true, json: async () => ({ ok: true, gid: 'g' }) })
+      }
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    const first = bg.send({ action: 'sendGrabbedLinks', links: ['https://example.com/slow.zip'] })
+    await vi.advanceTimersByTimeAsync(25000)
+    await first
+    // withTimeout 只判失败，并不中止请求；此时 App 侧可能已经建好了任务
+    slow = false
+    await bg.send({ action: 'sendGrabbedLinks', links: ['https://example.com/slow.zip'] })
+    expect(requestIds).toHaveLength(2)
+    expect(requestIds[1]).toBe(requestIds[0])
+  })
+
   it('重复 URL 只入队一次，且超过 200 条时截断', async () => {
     const bg = loadBackground()
     await vi.advanceTimersByTimeAsync(0)
     const summary = await bg.send({ action: 'sendGrabbedLinks', links: ['https://a/1.zip', 'https://a/1.zip'] })
     expect(summary.total).toBe(1)
+  })
+})
+
+describe('扩展回落直连 aria2 的边界（低：回包无法解析 / fetch 失败不得重复建任务）', () => {
+  beforeEach(() => { vi.useFakeTimers() })
+  afterEach(() => { vi.useRealTimers() })
+
+  const okDirect = { status: 200, ok: true, json: async () => ({ result: 'gid-direct' }) }
+  /** 只跑一条链接，返回 (队列项, 全部 fetch 调用) */
+  async function sendOne(fetchImpl) {
+    const calls = []
+    const bg = loadBackground({
+      fetchImpl: async (url, init) => {
+        calls.push({
+          url: String(url),
+          method: String(init?.method ?? 'GET'),
+          // 直连 aria2 的调用：回落路径里还有一次 getGlobalOption（查引擎目录），只数真正的建任务
+          rpcMethod: String(init?.body || '').includes('"method"') ? JSON.parse(String(init.body)).method : ''
+        })
+        return fetchImpl(String(url), init)
+      }
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    await bg.send({ action: 'sendGrabbedLinks', links: ['https://example.com/a.zip'], pageUrl: 'https://example.com/' })
+    const item = bg.state.session.get('batchQueue').items[0]
+    const rpcCalls = calls.filter(call => call.rpcMethod === 'aria2.addUri')
+    return { item, rpcCalls, calls }
+  }
+
+  it('App 回包无法解析（响应被截断）时不得回落直连：请求已送达，任务很可能已建好', async () => {
+    const { item, rpcCalls } = await sendOne(url => url.includes('/api/add')
+      ? { status: 200, ok: true, json: async () => { throw new SyntaxError('Unexpected end of JSON input') } }
+      : { status: 200, ok: true, json: async () => ({}) })
+    expect(rpcCalls).toHaveLength(0)
+    expect(item.status).toBe('failed')
+    expect(item.error).toBe('errUnknown')
+  })
+
+  it('fetch 失败且 App 端口确认不可达（请求未送达）时才回落直连', async () => {
+    const { item, rpcCalls } = await sendOne(url => {
+      if (url.includes('/api/add') || url.includes('/api/status')) throw new TypeError('Failed to fetch')
+      return okDirect
+    })
+    expect(rpcCalls).toHaveLength(1)
+    expect(item.status).toBe('done')
+  })
+
+  it('fetch 失败但 App 端口可达（请求可能已送达）时不回落直连', async () => {
+    const { item, rpcCalls } = await sendOne(url => {
+      if (url.includes('/api/add')) throw new TypeError('Failed to fetch')
+      return url.includes('/api/status') ? { status: 200, ok: true, json: async () => ({}) } : okDirect
+    })
+    expect(rpcCalls).toHaveLength(0)
+    expect(item.status).toBe('failed')
+    expect(item.error).toBe('errUnknown')
+  })
+
+  it('单条发送（右键菜单）结果未知后再发同一链接：复用 requestId 交给 App 去重，不重复建任务', async () => {
+    const bodies = []
+    let broken = true
+    const bg = loadBackground({
+      fetchImpl: async (url, init) => {
+        if (String(url).includes('/api/add')) {
+          bodies.push(JSON.parse(String(init?.body || '{}')))
+          if (broken) return { status: 200, ok: true, json: async () => { throw new SyntaxError('Unexpected end of JSON input') } }
+          return { status: 200, ok: true, json: async () => ({ ok: true, gid: 'g-single', deduplicated: true }) }
+        }
+        return okDirect
+      }
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    await bg.listeners.menuClicked({ menuItemId: 'download-with-aria2', linkUrl: 'https://example.com/b.zip' })
+    broken = false
+    await bg.listeners.menuClicked({ menuItemId: 'download-with-aria2', linkUrl: 'https://example.com/b.zip' })
+    expect(bodies).toHaveLength(2)
+    expect(bodies[0].requestId).toMatch(/^[0-9a-f]{16}$/)
+    expect(bodies[1].requestId).toBe(bodies[0].requestId)
+  })
+
+  it('未配对（401）仍视为接口不可用并回落直连', async () => {
+    const { item, rpcCalls } = await sendOne(url => url.includes('/api/add') ? { status: 401, ok: false, json: async () => ({}) } : okDirect)
+    expect(rpcCalls).toHaveLength(1)
+    expect(item.status).toBe('done')
   })
 })
 
@@ -241,7 +369,8 @@ describe('扩展接管失败的兜底重下（D-09）', () => {
       referrer: 'https://files.example.com/list'
     })
     expect(handled).toBe(true)
-    await flush(30)
+    // flush 是微任务预算：单条发送现在会先读一次 storage.session（复用上次结果未知的 requestId），多几跳
+    await flush(60)
     expect(bg.state.downloads).toHaveLength(1)
     expect(bg.state.downloads[0]).toMatchObject({
       url: 'https://files.example.com/report.pdf',
@@ -476,5 +605,23 @@ describe('配对结果写回配置（低 2）', () => {
     await flush()
     const res = await bg.send({ action: 'startPairing' })
     expect(res).toMatchObject({ ok: false, error: 'pairingNotAllowed' })
+  })
+
+  it('配对成功时按 App 返回的 scopes 标记是否含删除权限', async () => {
+    const token = 'ext_' + 'e'.repeat(43)
+    const withDelete = loadBackground({
+      fetchImpl: async () => ({
+        status: 200,
+        ok: true,
+        json: async () => ({ ok: true, token, port: 6800, scopes: ['download:add', 'tasks:read', 'tasks:control', 'tasks:delete', 'stream:control'] })
+      })
+    })
+    await flush()
+    expect(await withDelete.send({ action: 'startPairing' })).toMatchObject({ ok: true, canDelete: true })
+    const withoutDelete = loadBackground({
+      fetchImpl: async () => ({ status: 200, ok: true, json: async () => ({ ok: true, token, port: 6800, scopes: ['download:add', 'tasks:read'] }) })
+    })
+    await flush()
+    expect(await withoutDelete.send({ action: 'startPairing' })).toMatchObject({ ok: true, canDelete: false })
   })
 })

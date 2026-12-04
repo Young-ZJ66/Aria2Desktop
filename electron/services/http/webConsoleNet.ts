@@ -120,6 +120,15 @@ export function isLoopbackHostname(hostname: string): boolean {
 }
 
 /**
+ * TCP 对端地址是否为本机回环：只认 127.0.0.0/8 与 ::1（含 IPv4-mapped 写法），不做主机名解析。
+ * 用于决定能否采信反向代理的转发头。
+ */
+export function isLoopbackAddress(ip: string): boolean {
+  const normalized = normalizeIp(String(ip || ''))
+  return normalized.startsWith('127.') || normalized === '::1'
+}
+
+/**
  * origin/referer 与 Host 是否同源。
  *
  * Host 头不带协议：没有显式端口时只能确认主机名相同（浏览器对 http/https 默认端口

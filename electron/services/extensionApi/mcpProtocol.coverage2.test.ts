@@ -15,6 +15,7 @@ vi.mock('./mcpResources', () => ({
 vi.mock('./mcpTools', () => ({ callMcpTool: vi.fn() }))
 
 import { handleMcpRequest, type McpHost } from './mcpProtocol'
+import { callMcpTool } from './mcpTools'
 import type { ExtensionRequestAuth } from '../../utils/extensionApiCore'
 
 const res = {} as http.ServerResponse
@@ -128,5 +129,41 @@ describe('prompts/get：scope 闸门与错误翻译', () => {
       id: 7,
       error: { code: -32602, message: 'prompt plain' }
     })
+  })
+})
+
+describe('tools/call：删除类工具的 scope 闸门', () => {
+  const DEFAULT_PAIRED: ExtensionRequestAuth['scopes'] = ['download:add', 'tasks:read', 'tasks:control', 'stream:control']
+
+  beforeEach(() => {
+    vi.mocked(callMcpTool).mockReset()
+  })
+
+  it.each(['remove_task', 'purge_download_result'])(
+    '默认配对 scope（无 tasks:delete）调用 %s 返回 403 且不执行',
+    async (toolName) => {
+      const host = makeHost()
+      await handleMcpRequest(
+        host,
+        { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: toolName, arguments: { gid: 'g1', confirm: true } } },
+        res,
+        auth(DEFAULT_PAIRED)
+      )
+      expect(callMcpTool).not.toHaveBeenCalled()
+      expect(host.send).toHaveBeenCalledWith(res, 403, { ok: false, code: 'insufficient_scope', error: 'Forbidden' })
+    }
+  )
+
+  it('带 tasks:delete 的令牌可以执行 remove_task', async () => {
+    vi.mocked(callMcpTool).mockResolvedValueOnce({ ok: true, gid: 'g1' } as never)
+    const host = makeHost()
+    await handleMcpRequest(
+      host,
+      { jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'remove_task', arguments: { gid: 'g1', confirm: true } } },
+      res,
+      auth([...DEFAULT_PAIRED, 'tasks:delete'])
+    )
+    expect(callMcpTool).toHaveBeenCalledWith({ logger: host.logger }, 'remove_task', { gid: 'g1', confirm: true })
+    expect(host.send).toHaveBeenCalledWith(res, 200, { jsonrpc: '2.0', id: 12, result: { ok: true, gid: 'g1' } })
   })
 })

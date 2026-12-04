@@ -44,7 +44,7 @@ vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string, params?: Record<
 vi.mock('@/i18n', () => ({ setLocale: h.spies.setLocale }))
 vi.mock('@/shared/locale', () => ({ normalizeLocale: h.spies.normalizeLocale }))
 vi.mock('@/shared/aria2Error', () => ({ classifyAria2Error: h.spies.classifyError }))
-vi.mock('@/shared/downloadCompletion', () => ({ evaluateDownloadCompletion: h.spies.evaluateCompletion, shouldCancelPendingShutdown: h.spies.shouldCancelShutdown }))
+vi.mock('@/shared/downloadCompletion', async (importOriginal: () => Promise<Record<string, unknown>>) => ({ ...await importOriginal(), evaluateDownloadCompletion: h.spies.evaluateCompletion, shouldCancelPendingShutdown: h.spies.shouldCancelShutdown }))
 vi.mock('@/utils/feedback', () => ({ message: { error: h.spies.messageError, warning: h.spies.messageWarning, info: h.spies.messageInfo } }))
 vi.mock('@/composables/useAria2LocalService', () => ({ initLocalService: h.spies.initLocalService, stopStatusCheck: h.spies.stopStatusCheck }))
 vi.mock('@/composables/useTrafficMonitor', () => ({ useTrafficMonitor: () => ({ resetHistory: h.spies.resetHistory, startMonitor: h.spies.startMonitor, stopMonitor: h.spies.stopMonitor }) }))
@@ -73,7 +73,7 @@ function api(overrides: Record<string, unknown> = {}): Record<string, any> {
     onConfigChanged: vi.fn((cb: (data: { key: string, value: unknown }) => void) => { h.configCb = cb; return vi.fn() }),
     sendNotification: vi.fn(), extractArchive: vi.fn(), deleteFiles: vi.fn(async () => ({ success: true })), setTaskbarProgress: vi.fn(),
     systemCancelShutdown: vi.fn(async () => ({ success: true })), systemShutdown: vi.fn(async () => ({ success: true })), systemHibernate: vi.fn(async () => ({ success: true })),
-    close: vi.fn(), openFile: vi.fn(async () => ({ success: true })), openInExplorer: vi.fn(async () => ({ success: true })), openPath: vi.fn(async () => ({ success: true })),
+    close: vi.fn(), openFile: vi.fn(async () => ({ success: true })), openInExplorer: vi.fn(async () => ({ success: true })), openTaskDir: vi.fn(async () => ({ success: true })),
     aria2: { restart: vi.fn(async () => {}) }, ...overrides
   }
   vi.stubGlobal('window', { electronAPI: base })

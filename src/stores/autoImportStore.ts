@@ -118,7 +118,7 @@ export const useAutoImportStore = defineStore('autoImport', () => {
   async function deleteSubscription(id: string): Promise<{ success: boolean; error?: string }> {
     try {
       const result = await bridge().rssSubsDelete(id)
-      if (!result.success) lastError.value = ''
+      if (!result.success) lastError.value = result.error ?? ''
       else await loadSubscriptions()
       return result
     } catch (error) {
@@ -158,7 +158,7 @@ export const useAutoImportStore = defineStore('autoImport', () => {
   async function deleteFolder(id: string): Promise<{ success: boolean; error?: string }> {
     try {
       const result = await bridge().watchFoldersDelete(id)
-      if (!result.success) lastError.value = ''
+      if (!result.success) lastError.value = result.error ?? ''
       else await loadFolders()
       return result
     } catch (error) {

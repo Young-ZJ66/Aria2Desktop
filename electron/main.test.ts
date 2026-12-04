@@ -268,6 +268,7 @@ vi.mock('./controllers/IpcController', () => ({
     attachExtensionStatusProvider(provider: () => unknown) {
       h.state.statusProvider = provider
     }
+    attachExtensionApiServerProvider() {}
   }
 }))
 
@@ -689,6 +690,16 @@ describe('待处理链接队列', () => {
     expect(h.state.sends).toEqual([['pending-download-url', 'magnet:?xt=urn:btih:bbb']])
   })
 
+  it('窗口已销毁时 second-instance 会重建窗口，而不是只对不存在的窗口 show', async () => {
+    await loadMain()
+    h.state.rendererReadyCb?.()
+    h.state.windowDestroyed = true
+    h.state.calls = []
+    firstAppHandler('second-instance')({} as never, ['electron', 'main.js'] as never)
+    expect(h.state.calls).toContain('createWindow')
+    expect(h.state.calls).not.toContain('showWindow')
+  })
+
   it('open-url 只处理 magnet 前缀，其它协议忽略', async () => {
     await loadMain()
     h.state.rendererReadyCb?.()
@@ -733,11 +744,21 @@ describe('待处理链接队列', () => {
 })
 
 describe('窗口生命周期', () => {
-  it('minimizeToTray 开启时关闭窗口不退出应用', async () => {
+  it('minimizeToTray 开启且托盘存在时关闭窗口不退出应用', async () => {
     h.state.minimizeToTray = true
+    // 托盘确实建出来了：关窗只是收进托盘，所有窗口"关闭"后应用继续驻留
+    h.state.tray = {} as never
     await loadMain()
     firstAppHandler('window-all-closed')()
     expect(h.state.quitCalls).toBe(0)
+  })
+
+  it('minimizeToTray 开启但托盘不可用时，所有窗口关闭即退出（不留无界面进程）', async () => {
+    h.state.minimizeToTray = true
+    // 托盘创建失败：窗口关掉后既没有托盘图标也没有任务栏入口，进程不能再留在后台
+    await loadMain()
+    firstAppHandler('window-all-closed')()
+    expect(h.state.quitCalls).toBe(1)
   })
 
   it('minimizeToTray 关闭时关闭窗口即退出', async () => {

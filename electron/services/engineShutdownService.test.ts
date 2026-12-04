@@ -1,13 +1,32 @@
-import { describe, it, expect, vi } from 'vitest'
+import { beforeEach, describe, it, expect, vi } from 'vitest'
+
+const h = vi.hoisted(() => ({ execFileSync: vi.fn<(command: string, args: string[]) => string>() }))
 
 vi.mock('../utils/logger', () => ({
   createLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() })
 }))
+// 端口占用者识别用到的系统命令（netstat / ss / lsof / ps / PowerShell）在单测里一律打桩
+vi.mock('child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('child_process')>()
+  return { ...actual, execFileSync: h.execFileSync }
+})
+vi.mock('../utils/mainLocaleRuntime', () => ({ runtimeMainLocale: () => 'zh' }))
+vi.mock('../utils/mainErrorCopy', () => ({
+  mainError: (locale: string, key: string, params?: Record<string, unknown>) =>
+    (params ? locale + ':' + key + '|' + JSON.stringify(params) : locale + ':' + key)
+}))
 
 import {
   EngineShutdownService,
+  findPortOccupant,
   forceKillProcessTree,
+  isAria2ProcessName,
+  isOwnAria2CommandLine,
+  parseLsofPid,
+  parseNetstatListeningPids,
+  parseSsListeningPids,
   performRestartAndInstall,
+  processNameFromCommandLine,
   waitForPortRelease,
   type EngineProcessManagerLike,
   type EngineShutdownResult
@@ -349,5 +368,271 @@ describe('performRestartAndInstall', () => {
       expect(thrown.engineRestart).toEqual({ success: false, error: 'restart boom' })
       expect(throwError).toHaveBeenCalledWith('[UpdateInstall] 安装失败后重启 aria2 引擎异常:', expect.any(Error))
     })
+  })
+})
+
+describe('进程已退出但端口仍被占用', () => {
+  /** 我们的 aria2 已经不在运行（或本来就没启动） */
+  function idleManager(): EngineProcessManagerLike {
+    return { isRunning: () => false, stop: async () => true }
+  }
+
+  it('占用者是本应用启动的遗留 aria2：结束它并确认端口释放', async () => {
+    let killed = false
+    const forceKill = vi.fn(() => { killed = true })
+    const service = new EngineShutdownService({
+      getProcessManager: idleManager,
+      getPort: () => 6800,
+      isPortInUse: async () => !killed,
+      forceKill,
+      getPortOccupant: async () => ({
+        pid: 4321,
+        name: 'aria2c.exe',
+        commandLine: '"C:\\Tools\\aria2c.exe" --conf-path=C:\\Users\\t\\AppData\\Roaming\\Aria2Desktop\\aria2.conf'
+      }),
+      isOwnAria2: () => true,
+      pollIntervalMs: 1,
+      forceKillWaitMs: 20,
+      sleep: async () => {},
+      logger: silentLogger
+    })
+
+    const result = await service.requestShutdownAndWait(10)
+
+    expect(forceKill).toHaveBeenCalledTimes(1)
+    expect(forceKill).toHaveBeenCalledWith(4321)
+    expect(result).toMatchObject({ success: true, forced: true, processExited: true, portReleased: true })
+  })
+
+  it('占用者是别的程序：不动它，把身份带回供安装流程报错', async () => {
+    const forceKill = vi.fn()
+    const service = new EngineShutdownService({
+      getProcessManager: idleManager,
+      getPort: () => 6800,
+      isPortInUse: async () => true,
+      forceKill,
+      getPortOccupant: async () => ({ pid: 555, name: 'node.exe', commandLine: 'node server.js' }),
+      pollIntervalMs: 1,
+      forceKillWaitMs: 1,
+      sleep: async () => {},
+      logger: silentLogger
+    })
+
+    const result = await service.requestShutdownAndWait(5)
+
+    expect(forceKill).not.toHaveBeenCalled()
+    expect(result).toMatchObject({ success: false, portReleased: false, portOccupant: 'non-aria2', port: 6800 })
+  })
+
+  it('占用者是 aria2 但不是本应用（命令行里的 conf-path 不在本 userData 下）启动的：同样不动它', async () => {
+    const forceKill = vi.fn()
+    const service = new EngineShutdownService({
+      getProcessManager: idleManager,
+      getPort: () => 6800,
+      isPortInUse: async () => true,
+      forceKill,
+      getPortOccupant: async () => ({ pid: 777, name: 'aria2c', commandLine: 'aria2c --conf-path=/home/other/aria2.conf' }),
+      isOwnAria2: (occupant) => isOwnAria2CommandLine(occupant.commandLine, '/home/me/.config/Aria2Desktop'),
+      pollIntervalMs: 1,
+      forceKillWaitMs: 1,
+      sleep: async () => {},
+      logger: silentLogger
+    })
+
+    const result = await service.requestShutdownAndWait(5)
+
+    expect(forceKill).not.toHaveBeenCalled()
+    expect(result).toMatchObject({ success: false, portReleased: false, portOccupant: 'other-aria2' })
+  })
+
+  it('识别不出占用进程：按 unknown 上报，不强杀', async () => {
+    const forceKill = vi.fn()
+    const service = new EngineShutdownService({
+      getProcessManager: idleManager,
+      getPort: () => 6800,
+      isPortInUse: async () => true,
+      forceKill,
+      getPortOccupant: async () => null,
+      pollIntervalMs: 1,
+      forceKillWaitMs: 1,
+      sleep: async () => {},
+      logger: silentLogger
+    })
+
+    const result = await service.requestShutdownAndWait(5)
+
+    expect(forceKill).not.toHaveBeenCalled()
+    expect(result).toMatchObject({ success: false, portReleased: false, portOccupant: 'unknown' })
+  })
+})
+
+describe('performRestartAndInstall：端口仍被占用时中止安装', () => {
+  it('端口未释放时不启动安装程序，重启引擎并返回明确原因', async () => {
+    const restartAndInstall = vi.fn(async () => ({ success: true }))
+    const restartEngine = vi.fn(async () => ({ success: true }))
+
+    const result = await performRestartAndInstall({
+      saveSession: async () => ({ success: true }),
+      requestShutdownAndWait: async () => shutdownResult({
+        success: false, timedOut: true, processExited: true, portReleased: false, portOccupant: 'other-aria2', port: 6800
+      }),
+      restartAndInstall,
+      restartEngine,
+      logger: silentLogger
+    })
+
+    expect(restartAndInstall).not.toHaveBeenCalled()
+    expect(restartEngine).toHaveBeenCalledTimes(1)
+    expect(result).toMatchObject({ success: false, error: 'zh:engine.portOccupiedOtherAria2|{"port":6800}' })
+  })
+
+  it('本应用的遗留 aria2 已结束但端口仍未释放：提示手动结束残留进程', async () => {
+    const result = await performRestartAndInstall({
+      saveSession: async () => ({ success: true }),
+      requestShutdownAndWait: async () => shutdownResult({
+        success: false, timedOut: true, processExited: true, portReleased: false, portOccupant: 'own-aria2', port: 6800
+      }),
+      restartAndInstall: async () => ({ success: true }),
+      restartEngine: async () => ({ success: true }),
+      logger: silentLogger
+    })
+
+    expect(result).toMatchObject({ success: false, error: 'zh:engine.leftoverNotExited|{"port":6800}' })
+  })
+
+  it('端口已释放、只是进程状态未确认：保持原行为继续安装', async () => {
+    const restartAndInstall = vi.fn(async () => ({ success: true }))
+
+    const result = await performRestartAndInstall({
+      saveSession: async () => ({ success: true }),
+      requestShutdownAndWait: async () => shutdownResult({ success: false, timedOut: true, processExited: false, portReleased: true }),
+      restartAndInstall,
+      restartEngine: async () => ({ success: true }),
+      logger: silentLogger
+    })
+
+    expect(restartAndInstall).toHaveBeenCalledTimes(1)
+    expect(result.success).toBe(true)
+  })
+})
+
+describe('端口占用者识别的平台实现', () => {
+  const REAL_PLATFORM = process.platform
+
+  async function withPlatformAsync<T>(value: string, run: () => Promise<T>): Promise<T> {
+    Object.defineProperty(process, 'platform', { value, configurable: true })
+    try {
+      return await run()
+    } finally {
+      Object.defineProperty(process, 'platform', { value: REAL_PLATFORM, configurable: true })
+    }
+  }
+
+  beforeEach(() => {
+    h.execFileSync.mockReset()
+  })
+
+  it('解析 netstat -ano 的 LISTENING 行：IPv4/IPv6 两个地址属于同一 pid 时只算一个', () => {
+    const output = [
+      '',
+      'Active Connections',
+      '',
+      '  Proto  Local Address          Foreign Address        State           PID',
+      '  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1001',
+      '  TCP    127.0.0.1:6800         0.0.0.0:0              LISTENING       4321',
+      '  TCP    [::1]:6800             [::]:0                 LISTENING       4321',
+      '  TCP    127.0.0.1:16800        0.0.0.0:0              LISTENING       1002',
+      ''
+    ].join('\r\n')
+    expect(parseNetstatListeningPids(output, 6800)).toEqual([4321])
+    expect(parseNetstatListeningPids(output, 6801)).toEqual([])
+  })
+
+  it('解析 ss -ltnp 的 users 字段；看不到 pid（其它用户的进程）时不算识别到', () => {
+    const output = [
+      'State Recv-Q Send-Q Local Address:Port Peer Address:Port Process',
+      'LISTEN 0      128        127.0.0.1:6800      0.0.0.0:*     users:(("aria2c",pid=4321,fd=7))',
+      'LISTEN 0      5              *:8080             *:*           users:(("other",pid=555,fd=3))',
+      'LISTEN 0      128       [::ffff:127.0.0.1]:6800 *:*           users:(("aria2c",pid=4321,fd=8))',
+      'LISTEN 0      128            [::]:9999          [::]:*        '
+    ].join('\n')
+    expect(parseSsListeningPids(output, 6800)).toEqual([4321])
+    expect(parseSsListeningPids(output, 9999)).toEqual([])
+  })
+
+  it('解析 lsof -F p 的 p<pid> 行', () => {
+    expect(parseLsofPid('p4321\nfcwd\nn/private\np4321\n')).toEqual([4321])
+    expect(parseLsofPid('')).toEqual([])
+  })
+
+  it('aria2 进程名、命令行文件名与归属判断', async () => {
+    expect(isAria2ProcessName('aria2c.exe')).toBe(true)
+    expect(isAria2ProcessName('/usr/bin/aria2c')).toBe(true)
+    expect(isAria2ProcessName('aria2c-wrapper.sh')).toBe(false)
+    expect(processNameFromCommandLine('"C:\\Tools\\aria2c.exe" --conf-path=x.conf')).toBe('aria2c.exe')
+
+    const own = 'aria2c --conf-path=/home/me/.config/Aria2Desktop/aria2.conf'
+    const userData = '/home/me/.config/Aria2Desktop'
+    expect(isOwnAria2CommandLine(own, userData)).toBe(true)
+    // 仅前缀相同（Aria2Desktop vs Aria2Desk）不算同一个目录
+    expect(isOwnAria2CommandLine(own, '/home/me/.config/Aria2Desk')).toBe(false)
+    expect(isOwnAria2CommandLine('aria2c --conf-path=/home/other/.config/Aria2Desktop/aria2.conf', userData)).toBe(false)
+    expect(isOwnAria2CommandLine('', userData)).toBe(false)
+
+    // Windows：大小写与分隔符不敏感
+    await withPlatformAsync('win32', async () => {
+      expect(isOwnAria2CommandLine(
+        'c:\\tools\\aria2c.exe --conf-path=c:\\users\\t\\appdata\\roaming\\aria2desktop\\aria2.conf',
+        'C:\\Users\\t\\AppData\\Roaming\\Aria2Desktop'
+      )).toBe(true)
+    })
+  })
+
+  it('findPortOccupant：Windows 上先 netstat 取 pid，再用 PowerShell 取命令行', async () => {
+    h.execFileSync.mockImplementation((command, args) => {
+      if (command === 'netstat') return '  TCP    127.0.0.1:6800         0.0.0.0:0              LISTENING       4321\n'
+      expect(command).toBe('powershell.exe')
+      expect(args.join(' ')).toContain("'ProcessId=4321'")
+      return '"C:\\Tools\\aria2c.exe" --conf-path=C:\\Users\\t\\AppData\\Roaming\\Aria2Desktop\\aria2.conf\r\n'
+    })
+
+    const occupant = await withPlatformAsync('win32', () => findPortOccupant(6800))
+
+    expect(occupant).toEqual({
+      pid: 4321,
+      name: 'aria2c.exe',
+      commandLine: '"C:\\Tools\\aria2c.exe" --conf-path=C:\\Users\\t\\AppData\\Roaming\\Aria2Desktop\\aria2.conf'
+    })
+  })
+
+  it('findPortOccupant：同一端口对应多个 pid、系统命令不可用时返回 null', async () => {
+    h.execFileSync.mockImplementation(() => {
+      throw new Error('spawn netstat ENOENT')
+    })
+    expect(await withPlatformAsync('win32', () => findPortOccupant(6800))).toBeNull()
+
+    h.execFileSync.mockImplementation(() => '  TCP    0.0.0.0:6800   0.0.0.0:0   LISTENING   1\n  TCP    [::]:6800    [::]:0    LISTENING   2\n')
+    expect(await withPlatformAsync('win32', () => findPortOccupant(6800))).toBeNull()
+  })
+
+  it('findPortOccupant：类 Unix 上用 ss/lsof 取 pid、ps 取命令行', async () => {
+    h.execFileSync.mockImplementation((command, args) => {
+      if (command === 'ss') return 'LISTEN 0 128 127.0.0.1:6800 0.0.0.0:* users:(("aria2c",pid=4321,fd=7))\n'
+      if (command === 'lsof') return 'p4321\n'
+      expect(command).toBe('ps')
+      expect(args).toEqual(['-o', 'args=', '-p', '4321'])
+      return 'aria2c --conf-path=/home/me/.config/Aria2Desktop/aria2.conf'
+    })
+    const expected = { pid: 4321, name: 'aria2c', commandLine: 'aria2c --conf-path=/home/me/.config/Aria2Desktop/aria2.conf' }
+    expect(await withPlatformAsync('linux', () => findPortOccupant(6800))).toEqual(expected)
+
+    // macOS 没有 ss，直接走 lsof
+    h.execFileSync.mockImplementation((command, args) => {
+      if (command === 'ps') return 'aria2c --conf-path=/home/me/.config/Aria2Desktop/aria2.conf'
+      expect(command).toBe('lsof')
+      expect(args).toEqual(['-nP', '-iTCP:6800', '-sTCP:LISTEN', '-F', 'p'])
+      return 'p4321\n'
+    })
+    expect(await withPlatformAsync('darwin', () => findPortOccupant(6800))).toEqual(expected)
   })
 })

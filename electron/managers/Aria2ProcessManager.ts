@@ -9,6 +9,7 @@ import { createLogger } from '../utils/logger'
 import { mainError } from '../utils/mainErrorCopy'
 import type { MainErrorKey } from '../utils/mainErrorCopy'
 import { runtimeMainLocale } from '../utils/mainLocaleRuntime'
+import { appState } from '../utils/appState'
 import { nextRestartDelayMs, shouldResetRetryCount } from '../utils/engineRestartCore'
 import {
   describeMissingExecutableBit,
@@ -110,8 +111,17 @@ export class Aria2ProcessManager {
   /**
    * 优雅关闭钩子（由 Aria2Controller 注入，通过 RPC aria2.shutdown 触发会话保存）。
    * Windows 上进程信号是强杀，先走 RPC 才能保存会话；所有停止/重启路径统一经过 stop()。
+   * 入参是运行中进程**启动时**的 RPC 端口/密钥（见 runningRpc），可能已不同于当前配置。
    */
-  private gracefulShutdownHook: (() => Promise<void>) | null = null
+  private gracefulShutdownHook: ((rpc: { port: number; secret: string }) => Promise<void>) | null = null
+  /**
+   * 当前运行中的进程启动时实际监听的 RPC 端口/密钥（RPC 探活成功的那一刻记录，进程退出后清空）。
+   *
+   * 为什么不直接用 this.config：改端口/密钥后 updateConfig 会立刻改掉 this.config，
+   * 而旧进程要到 1.5 秒后的自动重启才换掉。这段窗口里关闭/重启引擎，保存会话与
+   * aria2.shutdown 必须按旧值发给旧进程——按新值发只会落空，stop() 随即回退成进程信号关闭。
+   */
+  private runningRpc: { port: number; secret: string } | null = null
 
   constructor(config: Partial<Aria2ProcessConfig> = {}) {
     this.resourceManager = ResourceManager.getInstance()
@@ -185,6 +195,13 @@ export class Aria2ProcessManager {
     // 此时返回成功是谎报——引擎马上会被停掉，UI 会显示运行中但引擎已死，且不会自动重启。
     if (this.isStopping) {
       logger.warn('Aria2 进程正在停止中，忽略本次启动请求')
+      return false
+    }
+
+    // 应用退出流程已经开始：此后无论谁要求启动（改配置后的延迟重启、崩溃自动恢复）都不该再把引擎拉起来。
+    // 否则"退出与重启并发"时，旧进程刚被优雅关掉、新进程又被启动，退出流程走完后它就成了没人管的孤儿。
+    if (appState.hasShutdownStarted()) {
+      logger.warn('应用正在退出，忽略本次引擎启动请求')
       return false
     }
 
@@ -279,6 +296,7 @@ export class Aria2ProcessManager {
         try { this.process.kill('SIGKILL') } catch { /* 进程可能已退出，忽略 kill 失败 */ }
       }
       this.process = null
+      this.runningRpc = null
       return false
     } finally {
       this.isStarting = false
@@ -335,6 +353,8 @@ export class Aria2ProcessManager {
       // 先做轻量 TCP 探测，避免每次都用 HTTP 超时等待；端口通了再验证协议层。
       if (await this.probePort(port)) {
         if (await this.probeRpc(port, secret)) {
+          // 记下这个进程实际认的端口/密钥：之后优雅关闭、端口释放探测都以它为准（见 runningRpc）
+          this.runningRpc = { port, secret }
           return true
         }
       }
@@ -444,6 +464,7 @@ export class Aria2ProcessManager {
     }
 
     this.process = null
+    this.runningRpc = null
 
     // 手动停止、正常退出或被信号终止时，不自动重启
     if (this.isStopping || code === 0 || signal === 'SIGTERM' || signal === 'SIGKILL') {
@@ -487,9 +508,18 @@ export class Aria2ProcessManager {
     }
   }
 
-  /** 注入优雅关闭钩子（RPC shutdown，触发 aria2 save-session） */
-  public setGracefulShutdown(hook: () => Promise<void>): void {
+  /** 注入优雅关闭钩子（RPC shutdown，触发 aria2 save-session）；入参为运行中进程启动时的端口/密钥 */
+  public setGracefulShutdown(hook: (rpc: { port: number; secret: string }) => Promise<void>): void {
     this.gracefulShutdownHook = hook
+  }
+
+  /**
+   * 运行中进程启动时的 RPC 端口/密钥；进程不在或已退出时返回 null。
+   * 调用方据此在"配置已被改动、旧进程还没换掉"的窗口期仍能连上旧进程。
+   */
+  public getRunningRpc(): { port: number; secret: string } | null {
+    if (!this.runningRpc || !this.isProcessAlive()) return null
+    return { ...this.runningRpc }
   }
 
   /** 订阅「引擎启动成功」事件（每次 spawn 成功后触发一次，含崩溃后的自动重启） */
@@ -568,7 +598,14 @@ export class Aria2ProcessManager {
       // 先尝试优雅关闭（RPC shutdown 会保存会话）；Windows 上直接发信号是强杀、不保存会话
       if (this.gracefulShutdownHook) {
         try {
-          await this.gracefulShutdownHook()
+          // 用进程**启动时**的端口/密钥去关：改过端口/密钥后 this.config 已是新值，而旧进程还在旧端口上、
+          // 只认旧密钥；按新值发请求会落空，随后回退成进程信号关闭（Windows 上即强杀，会话不保存）。
+          await this.gracefulShutdownHook(
+            this.getRunningRpc() ?? {
+              port: this.config.port,
+              secret: this.configManager.getConfigValue('rpc-secret') || this.config.secret
+            }
+          )
           // RPC 关闭后等待进程自行退出
           if (await this.waitForExit(GRACEFUL_EXIT_GRACE_MS)) {
             this.process = null
@@ -891,6 +928,9 @@ export class Aria2ProcessManager {
 
     logger.info('开始重启 Aria2 进程...')
 
+    // 记下旧进程实际在监听的端口：stop 之后 runningRpc 就清空了，而刚改过端口时它 != this.config.port
+    const previousRpc = this.getRunningRpc()
+
     try {
       // 先停止进程（stop 内部会先走 RPC 优雅关闭，保存会话后再退出）
       const stopSuccess = await this.stop()
@@ -898,12 +938,26 @@ export class Aria2ProcessManager {
         throw new Error(engineError('engine.stopFailed'))
       }
 
+      // stop 期间应用可能已经开始退出（退出流程自己也会 stop 引擎）：这时不能再 start，
+      // 否则退出流程结束后新进程就成了没人管的孤儿
+      if (appState.hasShutdownStarted()) {
+        logger.warn('应用正在退出，取消本次引擎重启')
+        return false
+      }
+
       // 等待进程完全清理
       await this.waitForProcessCleanup()
 
-      // 等待端口释放（探活循环，通常瞬时完成，替代原先固定 2 秒等待）
+      // 等待端口释放（探活循环，通常瞬时完成，替代原先固定 2 秒等待）。
+      // 刚改过端口时新旧端口都要确认：旧端口上退出中的旧进程必须真的走掉，
+      // 否则重启后新旧两个引擎同时存在，界面上连的是新的、下载却留在旧的里面。
       logger.info('等待端口完全释放...')
-      await this.waitForPortRelease(this.config.port, 5000)
+      const portsToRelease = previousRpc && previousRpc.port !== this.config.port
+        ? [previousRpc.port, this.config.port]
+        : [this.config.port]
+      for (const port of portsToRelease) {
+        await this.waitForPortRelease(port, 5000)
+      }
       await new Promise(resolve => setTimeout(resolve, 300))
 
       // 启动进程
@@ -962,6 +1016,12 @@ export class Aria2ProcessManager {
     // 2. 拒绝 on-download-* / on-bt-download-* 等执行外部命令的钩子选项，防止等价 RCE
     const BLOCKED_OPTION_PATTERN = /^on-(download|bt-download)-/
     const KEY_NAME_PATTERN = /^[a-z][a-z0-9-]*$/
+    // 值里不得带换行/回车等控制字符：aria2.conf 是"一行一个 key=value"的纯文本，
+    // 值中只要有一个换行，后半段就会成为一条独立配置（例如 on-download-complete=...），
+    // 等于绕过上面的键名白名单向配置文件注入任意选项。
+    // 控制字符类是刻意为之（拦下值里的换行/回车就是本检查的职责），关掉 no-control-regex
+    // eslint-disable-next-line no-control-regex
+    const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/
     const safeOptions: Record<string, string | number> = {}
     const keysToClear: string[] = []
 
@@ -988,6 +1048,12 @@ export class Aria2ProcessManager {
         if (typeof value === 'string' && /^(nan|infinity|-infinity)$/i.test(value.trim())) {
           logger.warn(`[Aria2ProcessManager] Blocked non-finite global option value: ${key}=${value}`)
           continue
+        }
+        if (CONTROL_CHAR_PATTERN.test(String(value))) {
+          // 发现即整体拒绝：抛错发生在任何写入之前，一项都不会落盘
+          throw new Error(engineError('engine.configWriteFailed', {
+            detail: `配置项 "${key}" 的值含有换行或控制字符 (the value of "${key}" contains a newline or control character)`
+          }))
         }
         safeOptions[key] = value
       }

@@ -352,6 +352,110 @@ describe('WatchFolderService 导入', () => {
   })
 })
 
+describe('WatchFolderService 多文件夹与源文件清理', () => {
+  let secondDir: string
+
+  beforeEach(() => {
+    secondDir = fs.mkdtempSync(path.join(os.tmpdir(), 'watch-test-2-'))
+  })
+
+  afterEach(() => {
+    fs.rmSync(secondDir, { recursive: true, force: true })
+  })
+
+  it('两个监听文件夹交替扫描：两个文件夹里的文件都会被导入（尺寸基准按文件夹分别记录）', async () => {
+    const { service } = makeService({
+      watchFolders: [folderConfig(), folderConfig({ id: 'folder-2', path: secondDir })]
+    })
+    writeStableFile(tmpDir, 'a.torrent', 'torrent-a')
+    writeStableFile(secondDir, 'b.torrent', 'torrent-b')
+
+    // 与 ticker 一致：每一跳依次扫描全部文件夹，共两跳
+    for (let round = 0; round < 2; round++) {
+      await service.scanNow('folder-1')
+      await service.scanNow('folder-2')
+    }
+
+    expect(mockedRpc).toHaveBeenCalledTimes(2)
+    expect(fs.existsSync(path.join(tmpDir, 'imported', 'a.torrent'))).toBe(true)
+    expect(fs.existsSync(path.join(secondDir, 'imported', 'b.torrent'))).toBe(true)
+  })
+
+  it('.txt 多个磁力部分添加失败：已添加的记哈希并归档源文件，重扫不会重复导入', async () => {
+    const { service, store } = makeService({ watchFolders: [folderConfig()] })
+    writeStableFile(tmpDir, 'list.txt', 'magnet:?xt=urn:btih:1\nmagnet:?xt=urn:btih:2\nmagnet:?xt=urn:btih:3')
+    let calls = 0
+    mockedRpc.mockImplementation(async (options: unknown) => {
+      calls += 1
+      if (String((options as { params?: unknown[][] }).params?.[0]?.[0]) === 'magnet:?xt=urn:btih:3') {
+        throw new Error('Aria2 RPC Error: rejected')
+      }
+      return `gid-${calls}`
+    })
+
+    const imported = await scan(service)
+
+    expect(imported).toBe(2)
+    expect(calls).toBe(3)
+    // 源文件已归档、哈希已记录：重扫不会再把前两条导一遍
+    expect(fs.existsSync(path.join(tmpDir, 'imported', 'list.txt'))).toBe(true)
+    const rescanned = await service.scanNow('folder-1')
+    expect(rescanned.imported).toBe(0)
+    expect(calls).toBe(3)
+    const log = store.get('autoImportLog') as AutoImportLogEntry[]
+    expect(log.filter(entry => entry.status === 'added')).toHaveLength(2)
+    expect(log.filter(entry => entry.status === 'error')).toHaveLength(1)
+  })
+
+  it('.txt 磁力全部添加失败：文件留原处、不记哈希，下一轮整体重试', async () => {
+    const { service, store } = makeService({ watchFolders: [folderConfig()] })
+    const filePath = writeStableFile(tmpDir, 'list.txt', 'magnet:?xt=urn:btih:1\nmagnet:?xt=urn:btih:2')
+    mockedRpc.mockRejectedValue(new Error('Aria2 RPC Error: dead'))
+
+    const failed = await scan(service)
+
+    expect(failed).toBe(0)
+    // 两条磁力都尝试过
+    expect(mockedRpc).toHaveBeenCalledTimes(2)
+    expect(fs.existsSync(filePath)).toBe(true)
+    expect(store.get('watchSeenHashes')).toBeUndefined()
+    // 只记一条文件级错误，而不是每条磁力各记一条
+    expect(store.get('autoImportLog') as AutoImportLogEntry[]).toHaveLength(1)
+
+    mockedRpc.mockResolvedValue('gid-retry')
+    const retried = await service.scanNow('folder-1')
+    expect(retried.imported).toBe(2)
+    expect(fs.existsSync(filePath)).toBe(false)
+  })
+
+  it('源文件清理失败：后续扫描不再重复计算哈希、不再重复写日志', async () => {
+    const { service, store } = makeService({ watchFolders: [folderConfig()] })
+    writeStableFile(tmpDir, 'file.torrent', 'torrent-data')
+    // 用同名普通文件占住 imported/ 的位置 → 归档目录创建失败 → 清理失败
+    fs.writeFileSync(path.join(tmpDir, 'imported'), 'placeholder')
+
+    const imported = await scan(service)
+
+    expect(imported).toBe(1)
+    expect(fs.existsSync(path.join(tmpDir, 'file.torrent'))).toBe(true)
+    let log = store.get('autoImportLog') as AutoImportLogEntry[]
+    expect(log.filter(entry => entry.status === 'added')).toHaveLength(1)
+    expect(log.filter(entry => entry.status === 'error')).toHaveLength(1)
+
+    // 文件仍在原地且没有变化：之后每一跳都应当静默
+    await service.scanNow('folder-1')
+    await service.scanNow('folder-1')
+    log = store.get('autoImportLog') as AutoImportLogEntry[]
+    expect(log).toHaveLength(2)
+
+    // 同名文件被改写（内容变了）：按一次新投递处理，而不是被永久忽略
+    writeStableFile(tmpDir, 'file.torrent', 'other-data')
+    const changed = await scan(service)
+    expect(changed).toBe(1)
+    expect(mockedRpc).toHaveBeenCalledTimes(2)
+  })
+})
+
 describe('WatchFolderService 定时器', () => {
   it('initialize 首跳登记 + 15 秒后第二跳导入', async () => {
     const { service } = makeService({ watchFolders: [folderConfig()] })

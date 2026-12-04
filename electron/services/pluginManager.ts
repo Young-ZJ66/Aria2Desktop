@@ -348,6 +348,8 @@ export class PluginManager {
   private pluginDir: string
   /** 每个插件注册的定时器（禁用时统一清理，防止插件遗留定时器常驻主进程） */
   private pluginTimers: Map<string, Set<NodeJS.Timeout>> = new Map()
+  /** 待触发的崩溃重启定时器（按插件 id）；禁用/卸载/重新激活/关闭时统一取消 */
+  private restartTimers: Map<string, NodeJS.Timeout> = new Map()
   private shuttingDown = false
 
   constructor(store: Store<StoreData>) {
@@ -539,6 +541,8 @@ export class PluginManager {
 
   /** 生产模式：每个插件一个 utilityProcess，主进程只暴露白名单 API。 */
   private activateWithWorker(pluginId: string, plugin: ManagedPlugin): void {
+    // 本次激活会让任何待触发的崩溃重启失去意义（旧定时器再去拉起只会多开一个 worker）
+    this.clearRestartTimer(pluginId)
     const mainFile = plugin.manifest.main || 'index.js'
     const resolvedPluginDir = path.resolve(plugin.path)
     const mainPath = path.resolve(resolvedPluginDir, mainFile)
@@ -745,10 +749,17 @@ export class PluginManager {
       plugin.status = 'error'
       plugin.error = `Plugin process exited with code ${code}; restarting (${plugin.restarts}/3)`
       logger.warn(`[PluginManager] Plugin "${pluginId}" exited with code ${code}, restart ${plugin.restarts}/3`)
+      // 触发时必须按 id 重新查找当前记录，不能沿用这里捕获的 plugin：等待期间插件可能已被
+      // 禁用/卸载，或被升级重装换成新记录（旧记录仍是 enabled=true）。沿用旧对象会拉起一个
+      // 不在 this.plugins 里的孤儿 worker，或在用户重新启用后再杀掉刚启动的新 worker。
       const timer = setTimeout(() => {
-        if (!this.shuttingDown && plugin.enabled) this.activateWithWorker(pluginId, plugin)
+        this.restartTimers.delete(pluginId)
+        const current = this.plugins.get(pluginId)
+        if (!current || this.shuttingDown || !current.enabled || current.worker) return
+        this.activateWithWorker(pluginId, current)
       }, 1000 * plugin.restarts)
       timer.unref?.()
+      this.restartTimers.set(pluginId, timer)
     } else {
       plugin.status = 'error'
       plugin.error = `Plugin process exited with code ${code}; restart limit reached`
@@ -990,6 +1001,14 @@ export class PluginManager {
     this.pluginTimers.delete(pluginId)
   }
 
+  /** 取消尚未触发的崩溃重启定时器（禁用/卸载/重新激活/关闭时调用） */
+  private clearRestartTimer(pluginId: string): void {
+    const timer = this.restartTimers.get(pluginId)
+    if (!timer) return
+    global.clearTimeout(timer)
+    this.restartTimers.delete(pluginId)
+  }
+
   /** 在 vm 上下文中执行插件代码（vm 非安全边界，插件视为可信代码，见文件头说明） */
   private executeInSandbox(code: string, context: PluginContext, pluginId: string): PluginInstance {
     const timerFns = this.createTrackedTimerFns(pluginId)
@@ -1206,6 +1225,8 @@ export class PluginManager {
       // 磁盘上的新版本已就位，此时才切换运行时状态。
       if (existing) this.stopWorker(existing, true)
       this.plugins.delete(id)
+      // 旧记录即将被新记录替换：它挂着的待触发崩溃重启必须一起取消
+      this.clearRestartTimer(id)
       const disabledList = this.getDisabledList()
       if (alreadyExists) {
         // 升级保留原启用状态：原来启用的从停用列表移除，原来停用的保持停用
@@ -1351,6 +1372,11 @@ export class PluginManager {
     disabledList.delete(pluginId)
     this.saveDisabledList(disabledList)
 
+    // 独立进程路径的 activateWithWorker 不会改 enabled（只有 vm 回退路径会置位）：
+    // 这里必须显式置回 true，否则禁用再启用后插件在状态里仍是「已禁用」、
+    // 下载事件不再送达、崩溃后也不会按次数重启。
+    plugin.enabled = true
+
     this.activatePlugin(pluginId)
     return true
   }
@@ -1383,6 +1409,8 @@ export class PluginManager {
     plugin.stopping = false
     // 清理插件遗留定时器（禁用后插件不应继续在主进程后台运行）
     this.clearPluginTimers(pluginId)
+    // 禁用后不得再由待触发的崩溃重启定时器拉起 worker
+    this.clearRestartTimer(pluginId)
 
     const disabledList = this.getDisabledList()
     disabledList.add(pluginId)
@@ -1483,6 +1511,9 @@ export class PluginManager {
     // 统一清理全部插件定时器，避免退出后遗留定时器持有主进程资源
     for (const id of this.pluginTimers.keys()) {
       this.clearPluginTimers(id)
+    }
+    for (const id of Array.from(this.restartTimers.keys())) {
+      this.clearRestartTimer(id)
     }
     this.plugins.clear()
   }

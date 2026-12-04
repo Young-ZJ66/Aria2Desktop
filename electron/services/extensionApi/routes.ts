@@ -209,7 +209,8 @@ export async function handleExtensionRequest(
     if (!requireScope(host, auth, res, 'download:add')) return
     const body = await readBodyOrReject(host, req, res)
     if (!body) return
-    const { status, payload } = await buildAdd(host, body.url, body.fileName, body.headers)
+    // requestId：扩展批量项的幂等键，超时重发 / 续传时由 add.ts 去重（见 buildAdd）
+    const { status, payload } = await buildAdd(host, body.url, body.fileName, body.headers, body.requestId)
     host.send(res, status, payload)
     return
   }
@@ -282,6 +283,9 @@ export async function handleExtensionRequest(
       host.send(res, 400, { ok: false, code: 'invalid_action', error: 'Unsupported action' })
       return
     }
+    // remove 是删除操作：与 /api/task 的 remove 一样额外要求 tasks:delete
+    // （默认配对令牌不含该 scope，需在配对时明确授予）
+    if (action === 'remove' && !requireScope(host, auth, res, 'tasks:delete')) return
     host.send(res, 200, await applyStreamTaskAction(action, id))
     return
   }
@@ -322,7 +326,7 @@ async function readBodyOrReject(
   host: RouteHost,
   req: http.IncomingMessage,
   res: http.ServerResponse
-): Promise<{ url: string; fileName: unknown; headers: unknown; title: unknown } | null> {
+): Promise<{ url: string; fileName: unknown; headers: unknown; title: unknown; requestId: unknown } | null> {
   let payload: unknown
   try {
     payload = await readJsonBody(req)
@@ -339,6 +343,7 @@ async function readBodyOrReject(
     url: url.trim(),
     fileName: (payload as { fileName?: unknown })?.fileName,
     headers: (payload as { headers?: unknown })?.headers,
-    title: (payload as { title?: unknown })?.title
+    title: (payload as { title?: unknown })?.title,
+    requestId: (payload as { requestId?: unknown })?.requestId
   }
 }

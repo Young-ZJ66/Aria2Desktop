@@ -22,11 +22,16 @@ const AUDIT_FILE_NAME = 'web-console-audit.json'
 /** 审计落盘防抖：连续操作合并成一次写入，避免每个请求都碰磁盘 */
 const AUDIT_FLUSH_DELAY_MS = 1000
 
-function truncateUtf8(value: string, maxBytes: number): string {
-  if (Buffer.byteLength(value, 'utf8') <= maxBytes) return value
-  let end = value.length
-  while (end > 0 && Buffer.byteLength(value.slice(0, end), 'utf8') > maxBytes) end -= 1
-  return value.slice(0, end)
+/**
+ * 按 UTF-8 字节数截断，不拆开多字节字符：从上限所在字节回退到字符边界
+ * （UTF-8 的后续字节形如 10xxxxxx，首字节的最高两位一定是 11）。一次性编码后只做一次回退。
+ */
+export function truncateUtf8(value: string, maxBytes: number): string {
+  const bytes = Buffer.from(value, 'utf8')
+  if (bytes.length <= maxBytes) return value
+  let end = Math.min(maxBytes, bytes.length)
+  while (end > 0 && (bytes[end] & 0xC0) === 0x80) end -= 1
+  return bytes.subarray(0, end).toString('utf8')
 }
 
 /** HTTP(S) URL 去掉 userinfo、query 与 hash；magnet 等其它 URI 只保留 scheme */
@@ -45,9 +50,16 @@ export function sanitizeAuditUri(value: string): string {
   }).replace(/\bmagnet:\?[^\s<>"']+/gi, 'magnet:')
 }
 
+/**
+ * 预裁剪上限（字符数）：输出最多 AUDIT_DETAIL_MAX_BYTES 字节，而每个字符至少占 1 字节，
+ * 比这长得多的输入后半段注定一个字也留不下。先裁剪再做正则与逐字符清洗：
+ * 请求体上限内的 1 MB 级明细不该在主进程里同步清洗上几秒。
+ */
+const AUDIT_DETAIL_INPUT_MAX_CHARS = AUDIT_DETAIL_MAX_BYTES * 4
+
 /** 审计 detail 去掉控制字符（防止伪造多行日志）、URI 敏感参数，并按字节截断 */
 export function sanitizeAuditDetail(detail: string): string {
-  const cleaned = Array.from(sanitizeAuditUri(String(detail)))
+  const cleaned = Array.from(sanitizeAuditUri(String(detail).slice(0, AUDIT_DETAIL_INPUT_MAX_CHARS)))
     .map((char) => {
       const code = char.charCodeAt(0)
       return code <= 0x1f || (code >= 0x7f && code <= 0x9f) ? ' ' : char
@@ -161,6 +173,9 @@ export function scheduleAuditFlush(host: AuditHost): void {
 
 /** 立即把审计日志写盘（先写临时文件再 rename，避免半截文件） */
 export function flushAuditLog(host: AuditHost): void {
+  // 尚未从磁盘载入时内存里是空数组，它不代表磁盘上没有历史：此时不写盘，
+  // 否则一次 apply()/stop() 就把之前的全部审计记录覆盖成 []。
+  if (!host.auditLoaded) return
   if (host.auditFlushTimer) {
     clearTimeout(host.auditFlushTimer)
     host.auditFlushTimer = null

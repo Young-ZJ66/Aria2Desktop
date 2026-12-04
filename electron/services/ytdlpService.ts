@@ -286,7 +286,15 @@ async function performInstall(
     // 真正执行一次，确认不是"下载成功但跑不起来"（如 glibc 不兼容/被拦截）
     const version = (await execYtdlp(['--version'], targetPath)).trim()
     logger.info(`yt-dlp 安装完成: ${version}`)
-    if (hadBackup) fs.rmSync(backupPath, { force: true })
+    // 备份删不掉（Windows 上旧版 yt-dlp.exe 仍被进程占用，EBUSY/EPERM）时只记日志并保留：
+    // 新版本已经装好并自检通过，不能因为清理失败而回滚；留下的备份会在下次安装前再清一次
+    if (hadBackup) {
+      try {
+        fs.rmSync(backupPath, { force: true })
+      } catch (backupError) {
+        logger.warn('yt-dlp 旧版本备份删除失败，暂时保留:', backupError)
+      }
+    }
     return { success: true, version }
   } catch (error) {
     fs.rmSync(tempPath, { force: true })

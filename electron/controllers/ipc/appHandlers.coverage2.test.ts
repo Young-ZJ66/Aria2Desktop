@@ -113,7 +113,9 @@ function register() {
     pluginMarket: {},
     getMainWindow: () => (state.hasWindow ? { id: 1 } : null),
     getExtensionConnection: () => null,
+    getExtensionApiServer: () => null,
     setHistoryDatabase: vi.fn(),
+    getHistoryDatabase: () => null,
     handle: (channel: string, handler: (event: unknown, ...args: any[]) => any) => handlers.set(channel, handler),
     listen: (channel: string, listener: (event: unknown, ...args: any[]) => any) => listeners.set(channel, listener)
   }

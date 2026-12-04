@@ -122,6 +122,26 @@ export class HistoryDatabase {
     }
   }
 
+  /**
+   * 按 gid 读单条记录（"打开任务目录"这类只需要一个任务的场景，不必整表加载）。
+   * 记录缺失或单条损坏时返回 null，与 loadAll "跳过坏行" 的口径一致。
+   */
+  getOne(gid: string): Record<string, unknown> | null {
+    if (!this.db) return HistoryDatabase.toRecord(this.loadJson()[gid])
+    try {
+      const rows = this.db.prepare('SELECT task_json FROM download_history WHERE gid = ?').all(gid) as { task_json?: string }[]
+      const taskJson = rows[0]?.task_json
+      return HistoryDatabase.toRecord(taskJson ? JSON.parse(taskJson) : null)
+    } catch (error) {
+      logger.error('[HistoryDatabase] Failed to load record:', error)
+      return null
+    }
+  }
+
+  private static toRecord(value: unknown): Record<string, unknown> | null {
+    return value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null
+  }
+
   saveAll(data: Record<string, unknown>): { success: boolean; error?: string } {
     if (!this.db) return this.saveJson(data)
     try {
@@ -144,8 +164,7 @@ export class HistoryDatabase {
           this.db.exec('DELETE FROM download_history')
         } else {
           // 删除已不在渲染层集合中的记录（清空/单条删除都走全量保存）
-          const placeholders = keys.map(() => '?').join(',')
-          this.db.prepare(`DELETE FROM download_history WHERE gid NOT IN (${placeholders})`).run(...keys)
+          this.deleteStaleRows(data)
         }
         this.db.exec('COMMIT')
       } catch (error) {
@@ -158,6 +177,28 @@ export class HistoryDatabase {
     } catch (error) {
       logger.error('[HistoryDatabase] Failed to save history:', error)
       return { success: false, error: String(error) }
+    }
+  }
+
+  /**
+   * 全量保存时删除"已不在渲染层集合中"的行。必须在调用方的事务内执行（与插入同一次提交/回滚）。
+   *
+   * 不能写成 `gid NOT IN (?, ?, …)` 把全部 gid 绑进一条语句：SQLite 对单条语句的绑定参数数有上限
+   * （内置 SQLite 为 32766，超过报 "too many SQL variables"），而历史上限 HISTORY_MAX_ROWS 是 5 万——
+   * 历史一过 32766 条，每次全量保存都会整笔回滚，之后新增/删除的历史再也存不进去。
+   * 改为先读出表内现有 gid、在内存里求差集，再分批 `gid IN (…)` 删除。
+   */
+  private deleteStaleRows(data: Record<string, unknown>): void {
+    if (!this.db) return
+    const rows = this.db.prepare('SELECT gid FROM download_history').all() as { gid: string }[]
+    const stale: string[] = []
+    for (const row of rows) {
+      if (!Object.prototype.hasOwnProperty.call(data, row.gid)) stale.push(row.gid)
+    }
+    for (let start = 0; start < stale.length; start += MAX_DELETE_BATCH) {
+      const batch = stale.slice(start, start + MAX_DELETE_BATCH)
+      const placeholders = batch.map(() => '?').join(',')
+      this.db.prepare(`DELETE FROM download_history WHERE gid IN (${placeholders})`).run(...batch)
     }
   }
 

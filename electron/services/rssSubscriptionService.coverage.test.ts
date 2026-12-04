@@ -171,6 +171,73 @@ describe('RSS 订阅的脏数据与降级', () => {
     expect(holder.warn).toHaveBeenCalledWith('[RssSubscription] 添加失败:', '测试订阅', '无链接', expect.any(String))
   })
 
+
+  it('超过 200 字符的 include 正则照样生效，不再被静默当作「无此过滤」', async () => {
+    const keywords = Array.from({ length: 60 }, (_, index) => `S${index}`).join('|')
+    const longPattern = `^Show (${keywords})\\b`
+    expect(longPattern.length).toBeGreaterThan(200)
+    const { service } = makeService({ rssSubscriptions: [baseSub({ includePattern: longPattern })] })
+    respondWith(rssXml([
+      { title: 'Show S7 1080p', link: 'https://example.com/a', guid: 'g-a' },
+      { title: 'Other 720p', link: 'https://example.com/b', guid: 'g-b' }
+    ]))
+
+    const result = await service.fetchNow('sub-1')
+
+    expect(result.added).toBe(1)
+    expect(result.items).toEqual([{ title: 'Show S7 1080p', link: 'https://example.com/a' }])
+  })
+
+  it('过滤正则超过长度上限时记警告并按「没有条目通过」处理，而不是放行全部', async () => {
+    const { service } = makeService({ rssSubscriptions: [baseSub({ includePattern: 'x'.repeat(2500) })] })
+    respondWith(rssXml([{ title: 'A', link: 'https://example.com/a', guid: 'g-a' }]))
+
+    const result = await service.fetchNow('sub-1')
+
+    expect(result.success).toBe(true)
+    expect(result.added).toBe(0)
+    expect(mockedRpc).not.toHaveBeenCalled()
+    expect(holder.warn).toHaveBeenCalledWith(expect.stringContaining('过滤正则超过'), expect.any(String))
+  })
+
+  it('没有 guid/enclosure/link 的条目按「没有链接」跳过，而不是记成重复条目', async () => {
+    const { service, store } = makeService({ rssSubscriptions: [baseSub()] })
+    respondWith(rssXml([{ title: '无键条目' }, { title: '正常', link: 'https://example.com/a', guid: 'g-a' }]))
+
+    const result = await service.fetchNow('sub-1')
+
+    expect(result.added).toBe(1)
+    const log = store.get('autoImportLog') as AutoImportLogEntry[]
+    expect(log.find(entry => entry.title === '无键条目')).toMatchObject({
+      status: 'skipped',
+      message: '条目没有可下载的 magnet/http(s) 链接'
+    })
+  })
+
+  it('重定向的 Location 无法解析时按失败返回，不在响应回调里抛出异常', async () => {
+    const { service, store } = makeService({ rssSubscriptions: [baseSub()] })
+    // 真实 http 模块的响应回调是异步触发的：回调里抛出的异常没有人接住。
+    // 这里同样把回调推到微任务里，复现"未捕获异常 / Promise 永远不落定"的现场
+    holder.requestMock.mockImplementationOnce((_options: unknown, callback: (res: unknown) => void) => {
+      const res = new EventEmitter() as EventEmitter & { statusCode: number; headers: Record<string, string>; resume: () => void }
+      res.statusCode = 302
+      res.headers = { location: 'https://[::1' }
+      res.resume = () => {}
+      queueMicrotask(() => callback(res))
+      const req = new EventEmitter() as EventEmitter & { setTimeout: () => void; end: () => void; destroy: (err?: Error) => void }
+      req.setTimeout = () => {}
+      req.end = () => {}
+      req.destroy = () => {}
+      return req
+    })
+
+    const result = await service.fetchNow('sub-1')
+
+    expect(result.success).toBe(false)
+    expect(result.error).toContain('Invalid redirect')
+    expect((store.get('rssSubscriptions') as RssSubscription[])[0].lastStatus).toBe('error')
+  })
+
   it('全部条目都被过滤掉时不写日志', async () => {
     const { service, store } = makeService({ rssSubscriptions: [baseSub({ includePattern: '不存在的标题' })] })
     respondWith(rssXml([{ title: 'A', link: 'https://example.com/a', guid: 'g-a' }]))

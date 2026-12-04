@@ -9,7 +9,7 @@ import { useSettingsStore } from '@/stores/settingsStore'
 import { useUiStore } from '@/stores/uiStore'
 import { resolveNotificationTitle, useNotificationStore } from '@/stores/notificationStore'
 import { classifyAria2Error } from '@/shared/aria2Error'
-import { evaluateDownloadCompletion, shouldCancelPendingShutdown } from '@/shared/downloadCompletion'
+import { evaluateDownloadCompletion, pickLatestCompletedTask, shouldCancelPendingShutdown } from '@/shared/downloadCompletion'
 import { useDownloadHistoryStore } from '@/stores/downloadHistoryStore'
 import { useStreamTaskStore } from '@/stores/streamTaskStore'
 import { useTrafficMonitor } from '@/composables/useTrafficMonitor'
@@ -20,6 +20,9 @@ import { useClipboardMonitor } from '@/composables/useClipboardMonitor'
 import { useKeyboardShortcuts } from '@/composables/useKeyboardShortcuts'
 import { taskPersistenceService } from '@/services/taskPersistenceService'
 import { stopTimeCleanupTimer, taskTimeService } from '@/services/taskTimeService'
+import { streamTaskPersistence } from '@/services/streamTaskPersistenceService'
+import { taskSizeSnapshotService } from '@/services/taskSizeSnapshotService'
+import { taskSourceService } from '@/services/taskSourceService'
 import type { useThemeManager } from '@/composables/useThemeManager'
 
 /**
@@ -191,6 +194,33 @@ export function useAppLifecycle(themeManager: ReturnType<typeof useThemeManager>
   const completedBatchGids = new Set<string>()
   // Windows 关机带 /t 60 的系统级 60 秒宽限；期间用户若又加了新任务，替他撤销
   let shutdownArmedAt = 0
+  let shutdownCancelInFlight = false
+  // 撤销挂起的关机。此前先清标记再发请求、也不看失败：撤销失败时关机倒计时还在走，
+  // 用户只看到"没反应"，而标记已丢、之后再也不重试。现在只有主进程确认取消成功才清标记，
+  // 失败/异常时提示原因并保留标记，下一次任务数变化时会再试；请求在途期间不重复发。
+  function cancelPendingShutdown(): void {
+    if (shutdownCancelInFlight) return
+    shutdownCancelInFlight = true
+    void Promise.resolve(window.electronAPI?.systemCancelShutdown?.())
+      .then((result) => {
+        if (result?.success) {
+          shutdownArmedAt = 0
+          message.info(t('notification.shutdownCancelled'))
+          return
+        }
+        message.error(t('generalSettings.shutdownCancelFailed', {
+          error: result?.error ?? t('settings.unknownError')
+        }))
+      })
+      .catch((error: unknown) => {
+        message.error(t('generalSettings.shutdownCancelFailed', {
+          error: error instanceof Error ? error.message : String(error)
+        }))
+      })
+      .finally(() => {
+        shutdownCancelInFlight = false
+      })
+  }
   watch(
     () =>
       [taskStore.activeTasks.length, taskStore.waitingTasks.length, connectionStore.isConnected, taskStore.completedTasks.length] as const,
@@ -212,10 +242,7 @@ export function useAppLifecycle(themeManager: ReturnType<typeof useThemeManager>
           batchTaskGids.add(task.gid)
         }
         if (shouldCancelPendingShutdown(shutdownArmedAt, Date.now(), taskCount)) {
-          shutdownArmedAt = 0
-          void window.electronAPI?.systemCancelShutdown?.().then((result) => {
-            if (result?.success) message.info(t('notification.shutdownCancelled'))
-          })
+          cancelPendingShutdown()
         }
         return
       }
@@ -228,6 +255,9 @@ export function useAppLifecycle(themeManager: ReturnType<typeof useThemeManager>
       }
       hadActiveTasks = false
       batchTaskGids.clear()
+      // 清之前把本批次的完成顺序记下来（Set 按插入顺序 = 收到完成事件的先后），
+      // "打开最近完成的任务"靠它定位，而不是用完成列表的 [0]
+      const completionOrder = [...completedBatchGids]
       completedBatchGids.clear()
       const action = settingsStore.getSetting('downloadCompleteAction') || 'none'
       if (action === 'none') return
@@ -244,7 +274,11 @@ export function useAppLifecycle(themeManager: ReturnType<typeof useThemeManager>
         // 打开最近完成任务的文件/目录：属于"下载完成工作流"的一部分。
         // 只使用 aria2 返回的文件路径，主进程还会再次校验路径必须位于下载目录内。
         if (action === 'open-folder' || action === 'open-file') {
-          const latestTask = taskStore.completedTasks[0]
+          // 打开的是"本批次里最近完成、且还在列表中"的任务。此前直接取 completedTasks[0]：
+          // 完成列表按完成时间排序，[0] 是最早完成的那个，批量下载时打开的是别的任务的文件。
+          const latestTask = pickLatestCompletedTask(completionOrder, taskStore.completedTasks)
+          // 本批次的任务在宽限期内都被删光了：没有东西可开，也不要去开别的批次留下的任务
+          if (!latestTask) return
           const latestFile = latestTask?.files?.find(file => Boolean(file.path))
           let result: { success: boolean; error?: string } | null | undefined
           if (action === 'open-file' && latestFile?.path) {
@@ -252,7 +286,7 @@ export function useAppLifecycle(themeManager: ReturnType<typeof useThemeManager>
           } else if (latestFile?.path) {
             result = await window.electronAPI?.openInExplorer?.(latestFile.path, latestTask?.dir)
           } else if (latestTask?.dir) {
-            result = await window.electronAPI?.openPath?.(latestTask.dir)
+            result = await window.electronAPI?.openTaskDir?.(latestTask.gid)
           }
           if (!result || result.success === false) {
             message.error(t('generalSettings.openAfterCompleteFailed', {
@@ -570,5 +604,11 @@ export function useAppLifecycle(themeManager: ReturnType<typeof useThemeManager>
   window.__flushPendingTaskData = async () => {
     await taskPersistenceService.flush()
     taskTimeService.flush()
+    // 下面几份同样是"合批 300ms 再写"的数据，退出时不强制落盘就会丢最后一段：
+    // 流媒体任务记录与任务大小快照是同步 localStorage，flush 即落盘；
+    // 任务来源走异步 IPC，需要 await。
+    streamTaskPersistence.flush()
+    taskSizeSnapshotService.flush()
+    await taskSourceService.flush()
   }
 }

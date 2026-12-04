@@ -621,8 +621,11 @@ describe('渲染进程崩溃处理', () => {
     }
     await flushMicrotasks(8)
     expect(win.reloads).toBe(3)
+    // 必须走 app.quit()（经由 before-quit 的优雅关闭：保存 aria2 会话、停掉引擎），
+    // 不能 app.exit(0) 直接退出——那样 aria2 会被强杀、会话不落盘
     expect(h.state.relaunched).toBe(1)
-    expect(h.state.exited).toBe(1)
+    expect(h.state.quit).toBe(1)
+    expect(h.state.exited).toBe(0)
   })
 
   it('崩溃对话框选择关闭时不重启', async () => {

@@ -5,6 +5,7 @@ import { useSettingsStore } from './settingsStore'
 import { taskTimeService } from '@/services/taskTimeService'
 import { taskPersistenceService } from '@/services/taskPersistenceService'
 import { taskSourceService, type TaskSource } from '@/services/taskSourceService'
+import { taskSizeSnapshotService } from '@/services/taskSizeSnapshotService'
 import { sessionManager } from '@/services/sessionManager'
 import { completedTaskDeleteService } from '@/services/completedTaskDeleteService'
 import { removeFromEngine } from '@/services/taskRemovalCore'
@@ -94,6 +95,8 @@ export const useTaskStore = defineStore('task', () => {
 
   // 指纹算法已抽到 @/utils/fingerprint（纯函数，便于单测）
   function setWaitingIfChanged(waiting: Aria2Task[]): void {
+    // 从会话恢复的暂停任务在恢复前大小为 0：用上个会话留下的快照补上（见 taskSizeSnapshotService）
+    waiting = taskSizeSnapshotService.hydrate(waiting)
     const fp = computeTaskListFingerprint(waiting)
     if (fp !== waitingFingerprint) {
       waitingFingerprint = fp

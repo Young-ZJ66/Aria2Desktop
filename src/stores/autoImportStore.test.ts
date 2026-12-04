@@ -153,12 +153,21 @@ describe('监听文件夹写操作', () => {
  * 且错误文本要么来自主进程、要么来自 IPC 异常——两条路径都不能抛到调用方。
  */
 describe('写操作的失败分支', () => {
-  it('删除订阅失败时清空 lastError 且不刷新列表', async () => {
-    api.rssSubsDelete.mockResolvedValue({ success: false })
+  it('删除订阅失败时把主进程的错误记进 lastError 且不刷新列表', async () => {
+    api.rssSubsDelete.mockResolvedValue({ success: false, error: '订阅不存在' })
     const store = useAutoImportStore()
     store.lastError = '旧错误'
     const result = await store.deleteSubscription('r1')
     expect(result.success).toBe(false)
+    expect(store.lastError).toBe('订阅不存在')
+    expect(api.rssSubsList).not.toHaveBeenCalled()
+  })
+
+  it('删除订阅失败且主进程没给原因时，lastError 置空', async () => {
+    api.rssSubsDelete.mockResolvedValue({ success: false })
+    const store = useAutoImportStore()
+    store.lastError = '旧错误'
+    await store.deleteSubscription('r1')
     expect(store.lastError).toBe('')
     expect(api.rssSubsList).not.toHaveBeenCalled()
   })
@@ -194,13 +203,13 @@ describe('写操作的失败分支', () => {
     await expect(store.saveFolder({ id: 'w2', path: '/x', enabled: true })).resolves.toEqual({ success: false, error: 'denied' })
   })
 
-  it('删除监听文件夹失败时清空 lastError 且不刷新列表', async () => {
-    api.watchFoldersDelete.mockResolvedValue({ success: false })
+  it('删除监听文件夹失败时把主进程的错误记进 lastError 且不刷新列表', async () => {
+    api.watchFoldersDelete.mockResolvedValue({ success: false, error: '目录被占用' })
     const store = useAutoImportStore()
     store.lastError = '旧错误'
     const result = await store.deleteFolder('w1')
     expect(result.success).toBe(false)
-    expect(store.lastError).toBe('')
+    expect(store.lastError).toBe('目录被占用')
     expect(api.watchFoldersList).not.toHaveBeenCalled()
   })
 

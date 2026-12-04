@@ -392,6 +392,56 @@ describe('pluginManager 补测：worker 消息分支', () => {
     vi.advanceTimersByTime(1000)
     expect(holder.workers.length).toBe(before)
   })
+
+  it('重启定时器触发时按 id 查找当前记录：旧记录已被移除/替换则不再拉起孤儿 worker', () => {
+    vi.useFakeTimers()
+    const { manager } = bootWorker({ id: 'w1', name: 'W1', version: '1.0.0' })
+    const plugin = managed(manager, 'w1')
+    const before = holder.workers.length
+    plugin.restarts = 0
+    plugin.enabled = true
+    ;(manager as any).handleWorkerExit('w1', plugin, 9)
+    expect(plugin.restarts).toBe(1)
+    // 升级/重装路径（installFromRegistry）：stopWorker 后 plugins.delete(id)，旧记录仍是 enabled=true
+    ;(manager as any).plugins.delete('w1')
+    vi.advanceTimersByTime(1000)
+    expect(holder.workers.length).toBe(before)
+  })
+
+  it('崩溃后禁用再启用：待触发的重启定时器不得杀掉新 worker 再拉起一个', () => {
+    vi.useFakeTimers()
+    const { manager, worker } = bootWorker({ id: 'w1', name: 'W1', version: '1.0.0' })
+    const plugin = managed(manager, 'w1')
+    worker.emit('exit', 1)
+    expect(plugin.restarts).toBe(1)
+    manager.disable('w1')
+    expect(holder.workers).toHaveLength(1)
+    manager.enable('w1')
+    expect(holder.workers).toHaveLength(2)
+    const fresh = plugin.worker as FakeWorker
+    vi.advanceTimersByTime(1000)
+    expect(holder.workers).toHaveLength(2)
+    expect(plugin.worker).toBe(fresh)
+  })
+
+  it('独立进程路径重新启用后 enabled 置回 true：如实上报、崩溃照常重启、下载事件照常送达', () => {
+    vi.useFakeTimers()
+    const { manager } = bootWorker({ id: 'w1', name: 'W1', version: '1.0.0' })
+    const plugin = managed(manager, 'w1')
+    manager.disable('w1')
+    manager.enable('w1')
+    expect(plugin.enabled).toBe(true)
+    expect(manager.getPlugins().find(item => item.manifest.id === 'w1')).toMatchObject({ enabled: true, status: 'running' })
+    const fresh = plugin.worker as FakeWorker
+    fresh.emit('spawn')
+    fresh.emit('message', { type: 'loaded', ok: true })
+    manager.emit('downloadComplete', { gid: 'g1', name: 'a.bin' })
+    expect(fresh.sentOfType('event')).toHaveLength(1)
+    fresh.emit('exit', 1)
+    expect(plugin.restarts).toBe(1)
+    vi.advanceTimersByTime(1000)
+    expect(holder.workers).toHaveLength(3)
+  })
 })
 
 describe('pluginManager 补测：市场安装参数与运行时字段', () => {

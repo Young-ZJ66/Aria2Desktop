@@ -316,4 +316,140 @@ describe('SpeedScheduler 生命周期', () => {
     expect(mockedRpc).toHaveBeenCalledTimes(2)
     expect(logs.warn).toHaveBeenCalledWith('[SpeedScheduler] Failed to clear speed limit:', expect.any(Error))
   })
+
+  it('清除限速失败时保留记忆，之后每轮检查重试，成功后才停止', async () => {
+    mockedRpc.mockReset()
+    mockedRpc.mockResolvedValue({})
+    mockedSettings.mockReturnValue(settingsWith([{ ...RULE, uploadLimit: 524288 }]))
+    const scheduler = new SpeedScheduler()
+
+    scheduler.check()
+    await flush()
+    expect(mockedRpc).toHaveBeenCalledTimes(1)
+
+    // 规则被删空，但这一次清除失败：引擎里的限速还在
+    mockedSettings.mockReturnValue(settingsWith([]))
+    mockedRpc.mockRejectedValueOnce(new Error('engine gone'))
+    scheduler.check()
+    await flush()
+    expect(mockedRpc).toHaveBeenCalledTimes(2)
+
+    // 旧的实现在清除失败后就把记忆清空了，这一轮不会再发指令，限速被永远留在引擎里
+    scheduler.check()
+    await flush()
+    expect(mockedRpc).toHaveBeenCalledTimes(3)
+    expect(mockedRpc).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        params: [{ 'max-overall-download-limit': '0', 'max-overall-upload-limit': '0' }]
+      })
+    )
+
+    // 清除成功后不再重复下发
+    scheduler.check()
+    await flush()
+    expect(mockedRpc).toHaveBeenCalledTimes(3)
+  })
+
+  it('stop() 时清除失败，下次 start() 仍会补一次清除', async () => {
+    mockedRpc.mockReset()
+    mockedRpc.mockResolvedValue({})
+    mockedSettings.mockReturnValue(settingsWith([RULE]))
+    const scheduler = new SpeedScheduler()
+
+    scheduler.check()
+    await flush()
+    mockedRpc.mockRejectedValueOnce(new Error('engine gone'))
+    scheduler.stop()
+    await flush()
+    expect(mockedRpc).toHaveBeenCalledTimes(2)
+
+    mockedSettings.mockReturnValue(settingsWith([]))
+    scheduler.start()
+    await flush()
+    expect(mockedRpc).toHaveBeenCalledTimes(3)
+    expect(mockedRpc).toHaveBeenLastCalledWith(
+      expect.objectContaining({ params: [{ 'max-overall-download-limit': '0' }] })
+    )
+    scheduler.stop()
+  })
+
+  it('切换到新规则失败后，窗口结束时的清除仍会回滚上一条规则的上传限速', async () => {
+    mockedRpc.mockReset()
+    mockedRpc.mockResolvedValue({})
+    mockedSettings.mockReturnValue(settingsWith([{ ...RULE, uploadLimit: 524288 }]))
+    const scheduler = new SpeedScheduler()
+
+    scheduler.check()
+    await flush()
+
+    // 切换到另一条规则，但下发失败：引擎里仍然是上一条规则的下载+上传限速
+    mockedSettings.mockReturnValue(settingsWith([{ ...RULE, name: '另一条规则', downloadLimit: 2048 }]))
+    mockedRpc.mockRejectedValueOnce(new Error('engine busy'))
+    scheduler.check()
+    await flush()
+    expect(mockedRpc).toHaveBeenCalledTimes(2)
+
+    mockedSettings.mockReturnValue(settingsWith([]))
+    scheduler.check()
+    await flush()
+    expect(mockedRpc).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        params: [{ 'max-overall-download-limit': '0', 'max-overall-upload-limit': '0' }]
+      })
+    )
+  })
+
+  it('从带上传限速的规则切到不带上传限速的规则时，顺带回滚上一条规则留下的上传限速', async () => {
+    mockedRpc.mockReset()
+    mockedRpc.mockResolvedValue({})
+    mockedSettings.mockReturnValue(settingsWith([{ ...RULE, uploadLimit: 524288 }]))
+    const scheduler = new SpeedScheduler()
+
+    scheduler.check()
+    await flush()
+
+    mockedSettings.mockReturnValue(settingsWith([{ ...RULE, name: '只限下载', downloadLimit: 2048 }]))
+    scheduler.check()
+    await flush()
+    expect(mockedRpc).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        params: [{ 'max-overall-download-limit': '2048', 'max-overall-upload-limit': '0' }]
+      })
+    )
+  })
+
+  it('上一条规则的清除尚未返回时命中新规则：等清除结束后再下发，避免两条指令乱序', async () => {
+    mockedRpc.mockReset()
+    mockedRpc.mockResolvedValue({})
+    mockedSettings.mockReturnValue(settingsWith([RULE]))
+    const scheduler = new SpeedScheduler()
+
+    scheduler.check()
+    await flush()
+
+    const gate: { release?: () => void } = {}
+    mockedRpc.mockImplementationOnce(
+      () =>
+        new Promise(resolve => {
+          gate.release = () => resolve({})
+        })
+    )
+    mockedSettings.mockReturnValue(settingsWith([]))
+    scheduler.check()
+    expect(mockedRpc).toHaveBeenCalledTimes(2)
+
+    // 清除还在路上：此时命中的新规则不能抢在它前面下发
+    mockedSettings.mockReturnValue(settingsWith([{ ...RULE, name: '新规则', downloadLimit: 2048 }]))
+    scheduler.check()
+    expect(mockedRpc).toHaveBeenCalledTimes(2)
+
+    gate.release?.()
+    await flush()
+    scheduler.check()
+    await flush()
+    expect(mockedRpc).toHaveBeenCalledTimes(3)
+    expect(mockedRpc).toHaveBeenLastCalledWith(
+      expect.objectContaining({ params: [{ 'max-overall-download-limit': '2048' }] })
+    )
+  })
 })

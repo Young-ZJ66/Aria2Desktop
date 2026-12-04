@@ -50,3 +50,24 @@ export const SHUTDOWN_CANCEL_WINDOW_MS = 60_000
 export function shouldCancelPendingShutdown(shutdownArmedAt: number, now: number, taskCount: number): boolean {
   return shutdownArmedAt > 0 && taskCount > 0 && now - shutdownArmedAt < SHUTDOWN_CANCEL_WINDOW_MS
 }
+
+/**
+ * 「下载完成后打开文件/目录」该打开哪一个任务。
+ *
+ * 历史教训：旧实现直接取 completedTasks[0]。完成列表是按完成时间排好序的展示数据，
+ * [0] 是最早完成的那个——一次批量下载多个任务时，打开的是别的任务的文件。
+ *
+ * @param completionOrder 本批次任务的完成顺序（按收到完成事件的先后，越靠后越新）
+ * @param completed 当前的已完成任务列表（任意顺序）
+ * @returns 本批次里最近完成、且仍在列表中的任务；本批次任务都已被删光则返回 undefined
+ */
+export function pickLatestCompletedTask<T extends { gid: string }>(
+  completionOrder: readonly string[],
+  completed: readonly T[]
+): T | undefined {
+  for (let i = completionOrder.length - 1; i >= 0; i--) {
+    const task = completed.find(item => item.gid === completionOrder[i])
+    if (task) return task
+  }
+  return undefined
+}

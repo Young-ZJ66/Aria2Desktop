@@ -10,6 +10,11 @@ import { runtimeMainLocale } from './mainLocaleRuntime'
 
 const logger = createLogger('Aria2ConfigManager')
 
+/** aria2.conf 一行一个 key=value：值里的换行/回车等控制字符会把一条配置拆成多条，必须拒绝 */
+// 控制字符类是刻意为之（拦下值里的换行/回车就是本检查的职责），关掉 no-control-regex
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/
+
 /**
  * Aria2ConfigManager - 管理 Aria2 配置文件
  * 保留原始文件中的注释和空行，仅更新已修改的键值对
@@ -197,12 +202,32 @@ bt-tracker=${DEFAULT_BT_TRACKERS_CSV}
     this.saveConfig()
   }
 
+  /**
+   * 校验一批待写入的配置值：含换行/回车等控制字符时抛错，且任何一项都还没进内存态。
+   *
+   * aria2.conf 是"一行一个 key=value"的纯文本，值里只要带一个换行，写盘后就被拆成两行，
+   * 后半段成为一条独立的配置（例如 on-download-complete=…），等于能向配置文件注入任意选项。
+   * 键由调用方限定为 aria2 选项名，这里守住值这一侧。
+   */
+  private assertSafeValues(configs: Record<string, string | number>): void {
+    for (const [key, value] of Object.entries(configs)) {
+      if (CONTROL_CHAR_PATTERN.test(String(value))) {
+        throw new Error(mainError(runtimeMainLocale(), 'engine.configWriteFailed', {
+          detail: `配置项 "${key}" 的值含有换行或控制字符 (the value of "${key}" contains a newline or control character)`
+        }))
+      }
+    }
+  }
+
   public setConfigValue(key: string, value: string | number) {
+    this.assertSafeValues({ [key]: value })
     this.configContent.set(key, String(value))
     this.scheduleSave()
   }
 
   public setMultipleConfigs(configs: Record<string, string | number>) {
+    // 先整体校验再写入：避免一批里前几项已进内存、后一项才因非法值失败，留下"半批生效"的状态
+    this.assertSafeValues(configs)
     for (const [key, value] of Object.entries(configs)) {
       this.configContent.set(key, String(value))
     }

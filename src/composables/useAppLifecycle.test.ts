@@ -68,6 +68,9 @@ const h = vi.hoisted(() => {
     stopStatusCheck: vi.fn(),
     flushTasks: vi.fn(() => Promise.resolve()),
     flushTimes: vi.fn(),
+    flushStreams: vi.fn(),
+    flushSources: vi.fn(() => Promise.resolve()),
+    flushSizes: vi.fn(),
     evaluateCompletion: vi.fn(() => state.completionDecision),
     shouldCancelShutdown: vi.fn(() => false),
     classifyError: vi.fn(() => state.errorKind),
@@ -107,7 +110,9 @@ vi.mock('vue-i18n', () => ({
 vi.mock('@/i18n', () => ({ setLocale: h.spies.setLocale }))
 vi.mock('@/shared/locale', () => ({ normalizeLocale: h.spies.normalizeLocale }))
 vi.mock('@/shared/aria2Error', () => ({ classifyAria2Error: h.spies.classifyError }))
-vi.mock('@/shared/downloadCompletion', () => ({
+// pickLatestCompletedTask 用真实实现（纯函数，自己有单测）
+vi.mock('@/shared/downloadCompletion', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/shared/downloadCompletion')>()),
   evaluateDownloadCompletion: h.spies.evaluateCompletion,
   shouldCancelPendingShutdown: h.spies.shouldCancelShutdown
 }))
@@ -156,6 +161,15 @@ vi.mock('@/services/taskPersistenceService', () => ({
 vi.mock('@/services/taskTimeService', () => ({
   stopTimeCleanupTimer: vi.fn(),
   taskTimeService: { flush: h.spies.flushTimes }
+}))
+vi.mock('@/services/streamTaskPersistenceService', () => ({
+  streamTaskPersistence: { flush: h.spies.flushStreams }
+}))
+vi.mock('@/services/taskSizeSnapshotService', () => ({
+  taskSizeSnapshotService: { flush: h.spies.flushSizes }
+}))
+vi.mock('@/services/taskSourceService', () => ({
+  taskSourceService: { flush: h.spies.flushSources }
 }))
 
 vi.mock('@/stores/connectionStore', () => ({
@@ -270,7 +284,7 @@ function fakeWindow(): { electronAPI: FakeApi } {
       close: vi.fn(),
       openFile: vi.fn(() => Promise.resolve({ success: true })),
       openInExplorer: vi.fn(() => Promise.resolve({ success: true })),
-      openPath: vi.fn(() => Promise.resolve({ success: true })),
+      openTaskDir: vi.fn(() => Promise.resolve({ success: true })),
       aria2: { restart: vi.fn(() => Promise.resolve()) }
     } as unknown as FakeApi
   }
@@ -348,6 +362,8 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
+  // 个别用例会临时换成真实实现（clearAllMocks 不复位实现），这里统一复位回默认
+  h.spies.shouldCancelShutdown.mockReturnValue(false)
 })
 
 describe('挂载时的初始化', () => {
@@ -878,11 +894,14 @@ describe('卸载与退出刷盘', () => {
     expect(h.spies.disconnect).toHaveBeenCalledTimes(1)
   })
 
-  it('挂载时注册的退出刷盘入口能落盘任务与时间', async () => {
+  it('挂载时注册的退出刷盘入口能落盘任务、时间、流媒体任务、来源与大小快照', async () => {
     await mountApp()
     await h.window.__flushPendingTaskData?.()
     expect(h.spies.flushTasks).toHaveBeenCalledTimes(1)
     expect(h.spies.flushTimes).toHaveBeenCalledTimes(1)
+    expect(h.spies.flushStreams).toHaveBeenCalledTimes(1)
+    expect(h.spies.flushSources).toHaveBeenCalledTimes(1)
+    expect(h.spies.flushSizes).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -1017,7 +1036,7 @@ describe('下载完成判定的边界', () => {
     h.state.completionDecision = 'fire'
     runCompletionWatcher()
     await vi.advanceTimersByTimeAsync(3000)
-    expect(api().openPath).toHaveBeenCalledWith('D:/dl')
+    expect(api().openTaskDir).toHaveBeenCalledWith('a1')
   })
 
   it('打开失败时把原因告诉用户', async () => {
@@ -1037,7 +1056,6 @@ describe('下载完成判定的边界', () => {
   })
 
   it('关机成功后新任务到来会撤销关机', async () => {
-    h.spies.shouldCancelShutdown.mockReturnValue(false)
     await armCompletion('shutdown')
     await fireCompletion()
     await vi.advanceTimersByTimeAsync(3000)
@@ -1048,6 +1066,133 @@ describe('下载完成判定的边界', () => {
     expect(api().systemCancelShutdown).toHaveBeenCalledTimes(1)
     await vi.runAllTicks()
     expect(h.spies.messageInfo).toHaveBeenCalledWith('notification.shutdownCancelled')
+  })
+
+  it('撤销成功后挂起标记清掉：之后的任务变化不再重复撤销', async () => {
+    const actual = await vi.importActual<typeof import('@/shared/downloadCompletion')>('@/shared/downloadCompletion')
+    h.spies.shouldCancelShutdown.mockImplementation(actual.shouldCancelPendingShutdown as unknown as () => boolean)
+    await armCompletion('shutdown')
+    await fireCompletion()
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(api().systemShutdown).toHaveBeenCalledTimes(1)
+    h.state.activeTasks = [{ gid: 'a2' }]
+    runCompletionWatcher()
+    await vi.runAllTicks()
+    expect(api().systemCancelShutdown).toHaveBeenCalledTimes(1)
+    expect(h.spies.messageInfo).toHaveBeenCalledWith('notification.shutdownCancelled')
+    h.state.activeTasks = [{ gid: 'a3' }]
+    runCompletionWatcher()
+    await vi.runAllTicks()
+    expect(api().systemCancelShutdown).toHaveBeenCalledTimes(1)
+  })
+
+  it('撤销关机失败时提示原因并保留挂起标记，之后任务再变化还会重试', async () => {
+    const actual = await vi.importActual<typeof import('@/shared/downloadCompletion')>('@/shared/downloadCompletion')
+    h.spies.shouldCancelShutdown.mockImplementation(actual.shouldCancelPendingShutdown as unknown as () => boolean)
+    await armCompletion('shutdown')
+    await fireCompletion()
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(api().systemShutdown).toHaveBeenCalledTimes(1)
+    api().systemCancelShutdown.mockResolvedValueOnce({ success: false, error: 'denied' })
+    h.state.activeTasks = [{ gid: 'a2' }]
+    runCompletionWatcher()
+    expect(api().systemCancelShutdown).toHaveBeenCalledTimes(1)
+    // Promise.resolve 包装一层会让结果晚几个微任务才到，这里等到宏任务边界再断言
+    await vi.advanceTimersByTimeAsync(0)
+    expect(h.spies.messageError).toHaveBeenCalledWith('generalSettings.shutdownCancelFailed|{"error":"denied"}')
+    expect(h.spies.messageInfo).not.toHaveBeenCalled()
+    // 标记没丢：任务数再变一次还会重试（这次沿用默认的成功返回）
+    h.state.activeTasks = [{ gid: 'a3' }, { gid: 'a4' }]
+    runCompletionWatcher()
+    expect(api().systemCancelShutdown).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(h.spies.messageInfo).toHaveBeenCalledWith('notification.shutdownCancelled')
+  })
+
+  it('撤销关机的 IPC 抛错时提示原因，而不是留下未处理的 Promise 拒绝', async () => {
+    await armCompletion('shutdown')
+    await fireCompletion()
+    await vi.advanceTimersByTimeAsync(3000)
+    api().systemCancelShutdown.mockRejectedValueOnce(new Error('ipc broken'))
+    h.spies.shouldCancelShutdown.mockReturnValue(true)
+    h.state.activeTasks = [{ gid: 'a2' }]
+    runCompletionWatcher()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(h.spies.messageError).toHaveBeenCalledWith('generalSettings.shutdownCancelFailed|{"error":"ipc broken"}')
+    expect(h.spies.messageInfo).not.toHaveBeenCalled()
+  })
+
+  it('撤销请求在途时不重复发送', async () => {
+    await armCompletion('shutdown')
+    let resolveCancel!: (value: { success: boolean }) => void
+    api().systemCancelShutdown.mockImplementationOnce(() => new Promise(resolve => { resolveCancel = resolve }))
+    h.spies.shouldCancelShutdown.mockReturnValue(true)
+    h.state.activeTasks = [{ gid: 'a2' }]
+    runCompletionWatcher()
+    h.state.activeTasks = [{ gid: 'a3' }]
+    runCompletionWatcher()
+    expect(api().systemCancelShutdown).toHaveBeenCalledTimes(1)
+    resolveCancel({ success: true })
+    await vi.runAllTicks()
+    expect(h.spies.messageInfo).toHaveBeenCalledWith('notification.shutdownCancelled')
+  })
+
+  it('多任务批次里打开的是最近完成的任务，而不是完成列表里最早的那个', async () => {
+    await armCompletion('open-file')
+    h.state.activeTasks = [{ gid: 'a1' }, { gid: 'b1' }]
+    runCompletionWatcher()
+    // b1 先完成、a1 后完成；完成列表是展示顺序（最早完成的排最前），与完成顺序无关
+    h.cbs.downloadComplete('b1')
+    h.cbs.downloadComplete('a1')
+    h.state.activeTasks = []
+    h.state.completedTasks = [
+      { gid: 'b1', dir: 'D:/dl', files: [{ path: 'D:/dl/b.mp4' }] },
+      { gid: 'a1', dir: 'D:/dl', files: [{ path: 'D:/dl/a.mp4' }] }
+    ]
+    h.state.completionDecision = 'fire'
+    runCompletionWatcher()
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(api().openFile).toHaveBeenCalledTimes(1)
+    expect(api().openFile).toHaveBeenCalledWith('D:/dl/a.mp4', 'D:/dl')
+  })
+
+  it('最近完成的任务在宽限期内被删掉时，退回打开本批次里次新的任务', async () => {
+    await armCompletion('open-file')
+    h.state.activeTasks = [{ gid: 'a1' }, { gid: 'b1' }]
+    runCompletionWatcher()
+    h.cbs.downloadComplete('b1')
+    h.cbs.downloadComplete('a1')
+    h.state.activeTasks = []
+    h.state.completedTasks = [
+      { gid: 'a1', dir: 'D:/dl', files: [{ path: 'D:/dl/a.mp4' }] },
+      { gid: 'b1', dir: 'D:/dl', files: [{ path: 'D:/dl/b.mp4' }] }
+    ]
+    h.state.completionDecision = 'fire'
+    runCompletionWatcher()
+    // 3 秒宽限内 a1 被用户删掉了
+    h.state.completedTasks = [{ gid: 'b1', dir: 'D:/dl', files: [{ path: 'D:/dl/b.mp4' }] }]
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(api().openFile).toHaveBeenCalledTimes(1)
+    expect(api().openFile).toHaveBeenCalledWith('D:/dl/b.mp4', 'D:/dl')
+  })
+
+  it('本批次任务在宽限期内全被删光时，不去打开别的批次留下的任务', async () => {
+    await armCompletion('open-file')
+    h.state.activeTasks = [{ gid: 'a1' }, { gid: 'b1' }]
+    runCompletionWatcher()
+    h.cbs.downloadComplete('a1')
+    h.cbs.downloadComplete('b1')
+    h.state.activeTasks = []
+    h.state.completedTasks = [
+      { gid: 'a1', dir: 'D:/dl', files: [{ path: 'D:/dl/a.mp4' }] },
+      { gid: 'b1', dir: 'D:/dl', files: [{ path: 'D:/dl/b.mp4' }] }
+    ]
+    h.state.completionDecision = 'fire'
+    runCompletionWatcher()
+    h.state.completedTasks = [{ gid: 'old', dir: 'D:/old', files: [{ path: 'D:/old/o.bin' }] }]
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(api().openFile).not.toHaveBeenCalled()
+    expect(h.spies.messageError).not.toHaveBeenCalled()
   })
 })
 

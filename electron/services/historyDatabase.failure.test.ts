@@ -32,6 +32,8 @@ interface FakeOptions {
   rows?: unknown[]
   /** all() 抛错，模拟库损坏 */
   allThrows?: boolean
+  /** 仅指定 SQL 的 all() 抛错（按语句区分：例如只让裁剪的 COUNT 失败） */
+  allThrowsOn?: (sql: string) => boolean
   /** exec 命中时抛错 */
   execThrows?: (sql: string) => boolean
   /** prepare 命中时抛错 */
@@ -57,7 +59,7 @@ function makeFakeDb(options: FakeOptions = {}) {
           return {}
         },
         all: () => {
-          if (options.allThrows) throw new Error('all boom')
+          if (options.allThrows || options.allThrowsOn?.(sql)) throw new Error('all boom')
           return options.rows ?? []
         }
       }
@@ -121,11 +123,27 @@ describe('saveAll 的事务与错误处理', () => {
   })
 
   it('裁剪失败只记警告，不影响本次保存的成功结果', () => {
-    // 容量管理是尽力而为：裁不掉旧行时宁可留着，也不能让用户这次保存失败
-    const { instance } = openWithFakeDb({ allThrows: true })
+    // 容量管理是尽力而为：裁不掉旧行时宁可留着，也不能让用户这次保存失败。
+    // 只让裁剪的 COUNT 失败：全量保存本身也要 all() 一次（读出现有 gid 以便删除陈旧行），那一步失败不算"裁剪失败"
+    const { instance } = openWithFakeDb({ allThrowsOn: sql => sql.includes('COUNT(*)') })
 
     expect(instance.saveAll({ g1: { gid: 'g1' } })).toEqual({ success: true })
     expect(logger.warn).toHaveBeenCalledWith('[HistoryDatabase] Failed to trim history rows:', expect.any(Error))
+  })
+
+  it('读出现有 gid 失败时整笔回滚并返回错误，不留半批写入', () => {
+    // 删除"已不在集合中的行"要先读出表内现有 gid：这一步失败时无法判断该删哪些行，
+    // 必须让整次保存失败（调用方据 success:false 重试），而不是提交一半后悄悄留下该删的历史
+    const { instance, calls } = openWithFakeDb({
+      allThrowsOn: sql => sql.startsWith('SELECT gid FROM download_history')
+    })
+
+    const result = instance.saveAll({ g1: { gid: 'g1', completedAt: 1 } })
+
+    expect(result.success).toBe(false)
+    expect(result.error).toContain('all boom')
+    expect(calls.exec).toContain('ROLLBACK')
+    expect(calls.exec).not.toContain('COMMIT')
   })
 })
 

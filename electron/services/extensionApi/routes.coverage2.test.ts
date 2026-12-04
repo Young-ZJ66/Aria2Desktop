@@ -8,6 +8,7 @@ const h = vi.hoisted(() => ({
     auth: { ok: true, via: 'secret' as string | null, record: null as null | Record<string, unknown> },
     authArg: null as null | Record<string, unknown>,
     scopeOk: true,
+    denyScopes: [] as string[],
     readValue: {} as unknown,
     readError: null as unknown,
     logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
@@ -34,7 +35,10 @@ vi.mock('./body', () => ({
     return h.state.readValue
   }
 }))
-vi.mock('./scope', () => ({ requireScope: () => h.state.scopeOk }))
+vi.mock('./scope', () => ({
+  // 可按 scope 名单独拒绝：用于验证某条路由是否真的多要了一道权限
+  requireScope: vi.fn((...args: unknown[]) => !h.state.denyScopes.includes(String(args[3])) && h.state.scopeOk)
+}))
 vi.mock('./add', () => ({ resolveForUrl: vi.fn(), buildAdd: vi.fn() }))
 vi.mock('./tasks', () => ({ buildStatusResponse: vi.fn(), buildTasksSnapshot: vi.fn(), applyTaskAction: vi.fn() }))
 vi.mock('./stream', () => ({ startStreamForUrl: vi.fn(), applyStreamTaskAction: vi.fn() }))
@@ -42,6 +46,9 @@ vi.mock('./mcpProtocol', () => ({ handleMcpRequest: vi.fn() }))
 vi.mock('./pairing', () => ({ handlePairingRequest: vi.fn() }))
 
 import { handleExtensionRequest } from './routes'
+import { requireScope } from './scope'
+import { applyStreamTaskAction } from './stream'
+import { buildAdd } from './add'
 
 function makeHost() {
   return {
@@ -65,6 +72,10 @@ beforeEach(() => {
   h.state.auth = { ok: true, via: 'secret', record: null }
   h.state.authArg = null
   h.state.scopeOk = true
+  h.state.denyScopes = []
+  vi.mocked(requireScope).mockClear()
+  vi.mocked(applyStreamTaskAction).mockClear()
+  vi.mocked(buildAdd).mockReset()
   h.state.readValue = {}
   h.state.readError = null
   h.state.send.mockClear()
@@ -105,6 +116,32 @@ describe('handleExtensionRequest 未覆盖分支', () => {
     expect(h.state.send).toHaveBeenCalledWith(res, 400, { ok: false, code: 'bad_request', error: 'Bad Request' })
   })
 
+  it('/api/stream-task remove 额外要求 tasks:delete，缺权限时不执行', async () => {
+    h.state.pathname = '/api/stream-task'
+    h.state.readValue = { action: 'remove', id: 's1' }
+    h.state.denyScopes = ['tasks:delete']
+    await handleExtensionRequest(makeHost(), req({ method: 'POST' }), res)
+    expect(requireScope).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), res, 'tasks:delete')
+    expect(applyStreamTaskAction).not.toHaveBeenCalled()
+  })
+
+  it('/api/stream-task remove 带删除权限时执行；pause / resume 只要求 stream:control', async () => {
+    h.state.pathname = '/api/stream-task'
+    h.state.readValue = { action: 'remove', id: 's1' }
+    await handleExtensionRequest(makeHost(), req({ method: 'POST' }), res)
+    expect(requireScope).toHaveBeenCalledTimes(2)
+    expect(requireScope).toHaveBeenNthCalledWith(1, expect.anything(), expect.anything(), res, 'stream:control')
+    expect(requireScope).toHaveBeenNthCalledWith(2, expect.anything(), expect.anything(), res, 'tasks:delete')
+    expect(applyStreamTaskAction).toHaveBeenCalledWith('remove', 's1')
+    for (const action of ['pause', 'resume']) {
+      vi.mocked(requireScope).mockClear()
+      h.state.readValue = { action, id: 's1' }
+      await handleExtensionRequest(makeHost(), req({ method: 'POST' }), res)
+      expect(requireScope).toHaveBeenCalledTimes(1)
+      expect(requireScope).toHaveBeenCalledWith(expect.anything(), expect.anything(), res, 'stream:control')
+    }
+  })
+
   it('/api/mcp 读取请求体抛非 Error 时回退 Bad Request', async () => {
     h.state.pathname = '/api/mcp'
     h.state.readError = 'plain bad body'
@@ -127,5 +164,14 @@ describe('handleExtensionRequest 未覆盖分支', () => {
     expect(h.state.logger.info).toHaveBeenCalledWith('扩展主动解除配对（unknown）')
     expect(h.state.apply).toHaveBeenCalled()
     expect(h.state.send).toHaveBeenCalledWith(res, 200, { ok: true, revoked: true })
+  })
+
+  it('/api/add 透传 requestId 给 buildAdd（扩展重发同一请求时由 App 去重）', async () => {
+    vi.mocked(buildAdd).mockResolvedValue({ status: 200, payload: { ok: true, gid: 'g1' } })
+    h.state.pathname = '/api/add'
+    h.state.readValue = { url: 'https://example.com/a.zip', requestId: 'req-dedupe-0009' }
+    await handleExtensionRequest(makeHost(), req({ method: 'POST' }), res)
+    expect(buildAdd).toHaveBeenCalledWith(expect.anything(), 'https://example.com/a.zip', undefined, undefined, 'req-dedupe-0009')
+    expect(h.state.send).toHaveBeenCalledWith(res, 200, { ok: true, gid: 'g1' })
   })
 })

@@ -52,7 +52,17 @@ class TaskSourceService {
           ? await window.electronAPI.getStoreValue(STORAGE_KEY)
           : null
         if (data && typeof data === 'object' && !Array.isArray(data)) {
-          this.records = new Map(Object.entries(data) as [string, TaskSourceRecord][])
+          const merged = new Map(Object.entries(data) as [string, TaskSourceRecord][])
+          // 本地缓存里有、后端没有的记录不能丢。此前这里直接整体替换：后端刚建好还是空的
+          // （例如从没有后端存储的版本升级过来）时，本地缓存的来源被清空，失败任务的重试
+          // 就拼不出原始请求了。后端是权威数据源（同一 gid 以它为准），本地独有的记录并入。
+          const localOnly = Array.from(this.records).filter(([gid]) => !merged.has(gid))
+          if (localOnly.length > 0) {
+            for (const [gid, record] of localOnly) merged.set(gid, record)
+            this.trimToLimit(merged)
+            this.schedulePersist()
+          }
+          this.records = merged
           devLog(`Loaded ${this.records.size} task sources from backend`)
         }
       } catch (error) {
@@ -74,6 +84,17 @@ class TaskSourceService {
     this.schedulePersist()
   }
 
+  /** 并集可能超出上限：按 createdAt 淘汰最旧的记录 */
+  private trimToLimit(records: Map<string, TaskSourceRecord>): void {
+    if (records.size <= MAX_RECORDS) return
+    const oldestFirst = Array.from(records.entries())
+      .sort((a, b) => (Number(a[1].createdAt) || 0) - (Number(b[1].createdAt) || 0))
+    for (let i = 0; i < oldestFirst.length - MAX_RECORDS; i++) {
+      const gid = oldestFirst[i]?.[0]
+      if (gid !== undefined) records.delete(gid)
+    }
+  }
+
   get(gid: string): TaskSourceRecord | undefined {
     return this.records.get(gid)
   }
@@ -87,6 +108,17 @@ class TaskSourceService {
   clear(): void {
     this.records.clear()
     this.schedulePersist()
+  }
+
+  /**
+   * 立即落盘（退出链路的 __flushPendingTaskData 调用）：取消合批定时器并等这次写入完成。
+   * 没有待写的内容时什么都不做。
+   */
+  async flush(): Promise<void> {
+    if (!this.persistTimer) return
+    clearTimeout(this.persistTimer)
+    this.persistTimer = null
+    await this.persist()
   }
 
   private schedulePersist(): void {

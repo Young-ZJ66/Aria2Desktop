@@ -331,6 +331,18 @@ describe('审计日志的载入、裁剪与落盘', () => {
     expect(() => server.flushAuditSync()).not.toThrow()
     expect(state.logWarn).toHaveBeenCalled()
   })
+
+  it('审计尚未载入时，停服不会用空数组覆盖磁盘上的历史', async () => {
+    state.userData = tmpDir
+    const file = path.join(tmpDir, 'web-console-audit.json')
+    const history = [{ time: '2026-01-01 00:00:00', ip: '1.2.3.4', action: 'add', detail: 'old', success: true }]
+    fs.writeFileSync(file, JSON.stringify(history))
+    // 控制台启动后还没有任何审计事件，只是 apply()/stop() 了一次：内存里的空数组不代表磁盘上没有历史
+    const server = makeServer({ webConsole: { enabled: false, token: MASTER } })
+    expect((await server.apply()).running).toBe(false)
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual(history)
+    expect(server.auditLog).toEqual([])
+  })
 })
 
 describe('SSE 订阅的边界', () => {
@@ -526,6 +538,74 @@ describe('handle 的剩余分支', () => {
     const server = makeServer({ webConsole: { token: MASTER } })
     const { res } = makeRes()
     expect(server.servePublic('/api/status', res)).toBe(false)
+  })
+
+  it('Content-Length 已经超限时不必读完请求体，直接回 413，且保持 keep-alive', async () => {
+    const server = makeServer({ webConsole: { token: MASTER } })
+    const { res, out } = makeRes()
+    const req = makeReq('POST', '/api/tasks', { ...auth(), 'content-length': String(1024 * 1024 + 1) }, '')
+    await server.handle(req, res, [])
+    expect(out.status).toBe(413)
+    // 请求体没读完就关连接，客户端会读不到响应（见 readBody 的注释）：不能带 Connection: close
+    expect(out.headers?.Connection).toBeUndefined()
+    expect(JSON.parse(out.body || '{}')).toMatchObject({ error: 'Request body too large', code: 'request_body_too_large' })
+    expect(state.rpc).not.toHaveBeenCalled()
+    // 413 写出后这个请求流只剩丢弃一个用途；万一它派发 error，不能变成未捕获异常
+    expect(() => req.emit('error', new Error('aborted'))).not.toThrow()
+  })
+
+  it('多文件种子用种子名作为任务名，并向 aria2 请求 bitTorrent 字段', async () => {
+    state.rpc.mockImplementation(async (options: { method: string }) => {
+      if (options.method !== 'aria2.tellActive') return []
+      return [{
+        gid: 'bt1',
+        status: 'active',
+        dir: 'D:\\downloads',
+        bitTorrent: { mode: 'multi', name: 'Ubuntu 24.04' },
+        files: [
+          { path: 'D:\\downloads\\Ubuntu 24.04\\ubuntu-24.04-desktop-amd64.iso' },
+          { path: 'D:\\downloads\\Ubuntu 24.04\\SHA256SUMS' }
+        ]
+      }]
+    })
+    const server = makeServer({ webConsole: { token: MASTER } })
+    const { res, out } = makeRes()
+    await server.handle(makeReq('GET', '/api/status', auth()), res, [])
+    const body = JSON.parse(out.body || '{}') as { active: { name: string }[] }
+    // 种子里第一个文件名往往又长又没辨识度，种子的名字才是用户认任务用的
+    expect(body.active[0].name).toBe('Ubuntu 24.04')
+    // aria2 只返回字段清单里列出的字段：不主动要 bitTorrent 就永远拿不到种子名
+    const requested = state.rpc.mock.calls.map(call => (call as unknown as [{ method: string; params?: unknown[] }])[0])
+    expect(requested.find(call => call.method === 'aria2.tellActive')?.params?.[0]).toContain('bitTorrent')
+  })
+
+  it('种子信息缺名称时回落到文件所在目录名；单文件任务仍用文件名', async () => {
+    state.rpc.mockImplementation(async (options: { method: string }) => {
+      if (options.method !== 'aria2.tellActive') return []
+      return [
+        {
+          gid: 'bt2',
+          status: 'active',
+          bitTorrent: { mode: 'multi' },
+          files: [{ path: '/downloads/Some Torrent/a.mkv' }, { path: '/downloads/Some Torrent/b.srt' }]
+        },
+        { gid: 'sf1', status: 'active', files: [{ path: '/downloads/ubuntu.iso' }] }
+      ]
+    })
+    const server = makeServer({ webConsole: { token: MASTER } })
+    const { res, out } = makeRes()
+    await server.handle(makeReq('GET', '/api/status', auth()), res, [])
+    const body = JSON.parse(out.body || '{}') as { active: { name: string }[] }
+    expect(body.active.map(task => task.name)).toEqual(['Some Torrent', 'ubuntu.iso'])
+  })
+
+  it('队列视图同样向 aria2 请求 bitTorrent 字段', async () => {
+    const server = makeServer({ webConsole: { token: MASTER } })
+    const { res, out } = makeRes()
+    await server.handle(makeReq('GET', '/api/queue', auth()), res, [])
+    expect(out.status).toBe(200)
+    const requested = state.rpc.mock.calls.map(call => (call as unknown as [{ method: string; params?: unknown[] }])[0])
+    expect(requested.find(call => call.method === 'aria2.tellWaiting')?.params?.[2]).toContain('bitTorrent')
   })
 
   it('publicHost 在回环时直接给 127.0.0.1，在局域网模式给字符串', () => {

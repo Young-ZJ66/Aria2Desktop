@@ -252,13 +252,16 @@
     "message": "一键配对"
   },
   "pairHint": {
-    "message": "点击后请在 App 弹窗点「允许」，密钥自动填入"
+    "message": "点击后请在 App 弹窗点「允许」，密钥自动填入；需要让扩展能删除任务时选「允许并可删除任务」"
   },
   "pairingWaiting": {
     "message": "请在 App 弹窗点「允许」"
   },
   "pairingSuccess": {
     "message": "配对成功，密钥已保存"
+  },
+  "pairingSuccessDelete": {
+    "message": "配对成功，密钥已保存（已授予删除任务权限）"
   },
   "pairingDenied": {
     "message": "已在 App 中拒绝"
@@ -408,6 +411,9 @@
   },
   "pairingDoneDesc": {
     "message": "扩展已连接到 Aria2 Desktop，可以发送下载了"
+  },
+  "pairingDoneDescDelete": {
+    "message": "扩展已连接到 Aria2 Desktop（已授予删除任务权限），可以发送下载了"
   },
   "tabGrab": {
     "message": "抓取链接"
@@ -688,7 +694,7 @@
     "message": "重新配对"
   },
   "errInsufficientScope": {
-    "message": "扩展的授权范围不足，请重新配对"
+    "message": "扩展的授权范围不足：删除任务需要在配对时选择「允许并可删除任务」，请点「重新配对」"
   },
   "errAppUnavailable": {
     "message": "无法连接 Aria2 Desktop，请确认应用正在运行"

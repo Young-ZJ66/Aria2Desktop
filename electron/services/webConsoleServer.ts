@@ -50,12 +50,26 @@ import {
   type SessionHost
 } from './http/webConsoleSession'
 import { servePublicAsset, type StaticHost } from './http/webConsoleStatic'
-import { hostHeaderHostname, isLoopbackHostname, parseAllowedIps } from './http/webConsoleNet'
+import { hostHeaderHostname, isLoopbackAddress, isLoopbackHostname, parseAllowedIps } from './http/webConsoleNet'
 import { LoginLimiter, TokenBucketLimiter } from './http/webConsoleRateLimit'
 import type { AuditEntry, SseClientMeta, WebConsoleSessionRecord } from './http/webConsoleTypes'
 
 /** 请求体上限：1 MiB。超过即 413 拒绝，避免单个请求把主进程内存撑爆 */
 const MAX_BODY = 1024 * 1024
+
+/**
+ * 证书/私钥文件的指纹（mtime + 大小）：写进监听签名，同路径下续期换了文件也会触发重启换上新证书。
+ */
+function fileFingerprint(file: string): string {
+  if (!file) return ''
+  try {
+    const stat = fs.statSync(file)
+    return `${stat.mtimeMs}:${stat.size}`
+  } catch {
+    // 文件暂时读不到：签名按「缺失」记，随后的重启路径会给出明确错误
+    return 'missing'
+  }
+}
 
 export class WebConsoleServer {
   private server: http.Server | null = null
@@ -113,6 +127,14 @@ export class WebConsoleServer {
    * 排队执行保证任意时刻只有一次 apply() 在跑。
    */
   private applyChain: Promise<unknown> = Promise.resolve()
+  /**
+   * 当前监听实例对应的「监听签名」（端口 / 白名单 / TLS 路径与文件指纹，见 applyOnce）。
+   *
+   * 设置页任何一次保存都会触发 store 监听再调一次 apply()，其中绝大多数只动了令牌或令牌元数据
+   * （细粒度令牌的 lastUsedAt 每用一次就写回一次）。签名没变就只热生效令牌与 trustProxy，
+   * 不重启监听——重启会清空服务端会话表与 SSE 长连接，浏览器端每分钟被踢下线一次。
+   */
+  private listenSignature = ''
 
   /** 启动/重启（设置变更时调用；未启用则停止）。并发调用会排队，避免抢同一端口。 */
   async apply(): Promise<{ running: boolean; port: number; token: string; error?: string }> {
@@ -128,10 +150,11 @@ export class WebConsoleServer {
   }
 
   private async applyOnce(): Promise<{ running: boolean; port: number; token: string; error?: string }> {
-    await this.stop()
+    // 先读配置、校验，再决定是否停服：配置没变（见下方热生效）时不动正在监听的实例
     const settings = getSettingsFresh()
     const config = settings.webConsole ?? {}
     if (!config.enabled) {
+      await this.stop()
       this.token = ''
       this.bindHost = '127.0.0.1'
       return { running: false, port: 0, token: '' }
@@ -139,6 +162,7 @@ export class WebConsoleServer {
 
     const port = Number(config.port) || 6802
     if (port < 1024 || port > 65535) {
+      await this.stop()
       this.lastError = 'Web 控制台端口必须在 1024-65535 之间'
       return { running: false, port: 0, token: '', error: this.lastError }
     }
@@ -149,6 +173,7 @@ export class WebConsoleServer {
       // 自动生成的令牌写回 settings，用户才能在设置页看到
       saveSettings({ ...settings, webConsole: { ...config, token } })
     } else if (isWeakConsoleToken(token)) {
+      await this.stop()
       // 长度之外还要拒绝全相同/常见弱值，否则 "0000000000000000" 这类口令可被秒破
       this.lastError = 'Web 控制台令牌至少需要 16 个字符，且不能使用全相同或常见弱令牌'
       return { running: false, port: 0, token: '', error: this.lastError }
@@ -156,16 +181,18 @@ export class WebConsoleServer {
     const scopedTokens = Array.isArray(config.tokens) ? config.tokens : []
     for (const entry of scopedTokens) {
       if (isWeakConsoleToken(String(entry?.token || ''))) {
+        // 运行中新增弱令牌同样停服：热生效不能变成跳过校验
+        await this.stop()
         this.lastError = 'Web 控制台细粒度令牌至少需要 16 个字符，且不能使用全相同或常见弱令牌'
         this.bindHost = '127.0.0.1'
         return { running: false, port: 0, token: '', error: this.lastError }
       }
     }
-    this.token = token
 
     // 白名单严格解析：非法规则拒绝启动，绝不允许把 '192.168.1.0/' 静默当成 /0
     const parsedAllowed = parseAllowedIps(config.allowedIps ?? [])
     if (parsedAllowed.error) {
+      await this.stop()
       this.lastError = parsedAllowed.error
       this.bindHost = '127.0.0.1'
       return { running: false, port: 0, token: '', error: this.lastError }
@@ -176,21 +203,52 @@ export class WebConsoleServer {
 
     // LAN 模式必须加密：明文 HTTP 下同网段任何设备都能抓到 Bearer 令牌（等价 admin）。
     // 两条合规路径：① 配置证书/私钥走 HTTPS；② 只监听 127.0.0.1，由反向代理终止 TLS。
+    const tlsPaths = this.resolveTlsPaths(config)
+    if (tlsPaths.error) {
+      await this.stop()
+      this.lastError = tlsPaths.error
+      return { running: false, port: 0, token: '', error: this.lastError }
+    }
+    if (!loopbackOnly && !tlsPaths.certPath) {
+      await this.stop()
+      this.lastError = webConsoleTlsError(runtimeMainLocale(), 'lan-requires-tls')
+      return { running: false, port: 0, token: '', error: this.lastError }
+    }
+
+    // 监听签名：决定「要不要换一个监听实例」的全部因素——端口、白名单（同时决定绑定地址与放行名单）、
+    // TLS 路径及证书/私钥文件的指纹（同路径下续期换了文件也能被发现）。
+    //
+    // 签名没变就走热生效，不重启、不清会话：主令牌、细粒度令牌（增删/改权限/lastUsedAt）与 trustProxy
+    // 都是每次请求现读设置或实例字段，改完即生效。而细粒度令牌每用一次就写回一次 lastUsedAt，真实环境里
+    // 这次保存会触发 store 监听再调一次 apply()，以前每一次都把监听重启，服务端会话表随之清空，
+    // 用户每分钟被踢下线一次。
+    // 注意：校验排在比较签名之前，运行中改出弱令牌或非法白名单时仍然停服并报错，热生效不等于跳过校验。
+    const signature = JSON.stringify([
+      port,
+      allowed,
+      tlsPaths.certPath,
+      tlsPaths.keyPath,
+      fileFingerprint(tlsPaths.certPath),
+      fileFingerprint(tlsPaths.keyPath)
+    ])
+    if (this.server && signature === this.listenSignature) {
+      this.token = token
+      this.trustProxy = Boolean(config.trustProxy)
+      this.lastError = ''
+      return { running: true, port: this.actualPort, token }
+    }
+
+    await this.stop()
     const tls = this.loadTlsCredentials(config)
     if (tls.error) {
       this.lastError = tls.error
-      this.bindHost = '127.0.0.1'
       return { running: false, port: 0, token: '', error: this.lastError }
     }
-    if (!loopbackOnly && !tls.options) {
-      this.lastError =
-        webConsoleTlsError(runtimeMainLocale(), 'lan-requires-tls')
-      this.bindHost = '127.0.0.1'
-      return { running: false, port: 0, token: '', error: this.lastError }
-    }
+    this.token = token
     this.bindHost = bindHost
     this.tlsEnabled = Boolean(tls.options)
     this.trustProxy = Boolean(config.trustProxy)
+    this.listenSignature = signature
 
     return await new Promise((resolve) => {
       const handler = (req: http.IncomingMessage, res: http.ServerResponse) => {
@@ -273,19 +331,36 @@ export class WebConsoleServer {
    * 未配置返回空对象（走 HTTP，仅允许 loopback）；配置了但读不到/内容非法则返回 error 让 apply() 拒绝启动，
    * 避免"以为开了 HTTPS 实际还在明文"的静默降级。
    */
-  private loadTlsCredentials(config: WebConsoleSettings): { options?: https.ServerOptions; error?: string } {
-    // 错误文案会原样显示在设置页，按主进程语言生成
-    const locale = runtimeMainLocale()
+  /**
+   * HTTPS 证书/私钥路径的基础校验：必须成对配置且都是绝对路径。
+   *
+   * 只在路径这一层校验，读文件留给 loadTlsCredentials：applyOnce 要先拿路径算监听签名，
+   * 决定这次配置变更走热生效还是重启，热生效不该每次都去读一遍证书文件。
+   */
+  private resolveTlsPaths(config: WebConsoleSettings): { certPath: string; keyPath: string; error?: string } {
     const certPath = String(config.tlsCertPath || '').trim()
     const keyPath = String(config.tlsKeyPath || '').trim()
-    if (!certPath && !keyPath) return {}
-    if (!certPath || !keyPath) {
-      return { error: webConsoleTlsError(locale, 'pair-required') }
-    }
+    if (!certPath && !keyPath) return { certPath, keyPath }
+    // 错误文案会原样显示在设置页，按主进程语言生成
+    const locale = runtimeMainLocale()
+    if (!certPath || !keyPath) return { certPath, keyPath, error: webConsoleTlsError(locale, 'pair-required') }
     // 只接受绝对路径：相对路径的解析基准随 cwd 变化，容易被诱导读取任意文件
     if (!path.isAbsolute(certPath) || !path.isAbsolute(keyPath)) {
-      return { error: webConsoleTlsError(locale, 'absolute-path') }
+      return { certPath, keyPath, error: webConsoleTlsError(locale, 'absolute-path') }
     }
+    return { certPath, keyPath }
+  }
+
+  /**
+   * 读取 HTTPS 证书/私钥。
+   * 未配置返回空对象（走 HTTP，仅允许 loopback）；配置了但读不到/内容非法则返回 error 让 apply() 拒绝启动，
+   * 避免"以为开了 HTTPS 实际还在明文"的静默降级。
+   */
+  private loadTlsCredentials(config: WebConsoleSettings): { options?: https.ServerOptions; error?: string } {
+    const { certPath, keyPath, error } = this.resolveTlsPaths(config)
+    if (error) return { error }
+    // 未配置证书：按 HTTP 监听（applyOnce 已保证此时只监听回环地址）
+    if (!certPath) return {}
     try {
       const cert = fs.readFileSync(certPath)
       const key = fs.readFileSync(keyPath)
@@ -294,7 +369,7 @@ export class WebConsoleServer {
       return { options: { cert, key } }
     } catch (error) {
       logger.error('[WebConsole] Failed to load TLS credentials:', error)
-      return { error: webConsoleTlsError(locale, 'load-failed', error instanceof Error ? error.message : String(error)) }
+      return { error: webConsoleTlsError(runtimeMainLocale(), 'load-failed', error instanceof Error ? error.message : String(error)) }
     }
   }
 
@@ -322,20 +397,45 @@ export class WebConsoleServer {
     res.end(data)
   }
 
-  private async readBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
-    return await new Promise((resolve, reject) => {
+  private readBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+    return new Promise((resolve, reject) => {
+      // Content-Length 已经超限就不必读：立刻回 413，剩余字节直接丢弃
+      const declared = Number(String(req.headers['content-length'] || ''))
+      if (Number.isFinite(declared) && declared > MAX_BODY) {
+        // 这个请求流之后只剩「丢弃」一个用途；万一它派发 error（连接异常时 Node 可能销毁未完成的请求流），
+        // 没有监听器就是未捕获异常，所以留一个空监听器兜底
+        req.on('error', () => {})
+        req.resume()
+        reject(new Error('Request body too large'))
+        return
+      }
       let size = 0
       const chunks: Buffer[] = []
+      let settled = false
+      // 超限后不 destroy 连接：继续把剩余数据读完丢弃，413 响应才有机会写回客户端；
+      // 一旦 destroy，客户端在响应写出前就被重置，只会看到 socket hang up / ECONNRESET。
+      // 同理响应不能带 Connection: close——请求体没读完就关连接，内核会对未读数据回 RST，
+      // 客户端同样读不到响应（chunked 请求下实测间歇出现）。保持 keep-alive：Node 把剩余请求体
+      // 丢弃后，这条连接照常处理下一个请求。
+      // settle 之后 data/end 事件一律忽略；error 监听器保留，避免未处理的 error 事件。
+      const fail = (error: Error) => {
+        if (settled) return
+        settled = true
+        chunks.length = 0
+        reject(error)
+      }
       req.on('data', (chunk: Buffer) => {
+        if (settled) return
         size += chunk.length
         if (size > MAX_BODY) {
-          reject(new Error('Request body too large'))
-          req.destroy()
+          fail(new Error('Request body too large'))
           return
         }
         chunks.push(chunk)
       })
       req.on('end', () => {
+        if (settled) return
+        settled = true
         try {
           const raw = Buffer.concat(chunks).toString('utf-8')
           resolve(raw ? JSON.parse(raw) as Record<string, unknown> : {})
@@ -343,7 +443,7 @@ export class WebConsoleServer {
           reject(new Error('Invalid JSON body'))
         }
       })
-      req.on('error', reject)
+      req.on('error', fail)
     })
   }
 
@@ -447,6 +547,23 @@ export class WebConsoleServer {
     if (machineName) allowed.add(machineName)
     allowed.add(this.publicHost())
     return allowed.has(hostname)
+  }
+
+  /**
+   * 反向代理场景下请求对外呈现的 Host：X-Forwarded-Host（取第一个值），没有或畸形时退回原始 Host。
+   *
+   * 只有显式开启 trustProxy、且 TCP 对端是本机回环地址时才采信：代理头可以被直连客户端伪造，
+   * 而回环对端只可能是本机进程（用户自己架的反向代理就在其中）。对外部对端返回 null，
+   * 调用方照旧用原始 Host 做本机地址名单与同源比较，行为与未开启 trustProxy 时完全一致。
+   * 已知取舍：开启后来自回环的直连请求也不再套用本机地址名单——会话 Cookie 按域名隔离、
+   * 同源校验照常进行，DNS rebinding 拿不到会话，这道纵深防线在这里让位给代理。
+   */
+  private forwardedHostHeader(req: http.IncomingMessage): string | null {
+    if (!this.trustProxy) return null
+    if (!isLoopbackAddress(req.socket.remoteAddress || '')) return null
+    const forwarded = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim()
+    if (forwarded && hostHeaderHostname(forwarded)) return forwarded
+    return String(req.headers.host || '').trim() || null
   }
 
   /** 只读接口令牌桶：返回需要等待的秒数，0 表示放行 */

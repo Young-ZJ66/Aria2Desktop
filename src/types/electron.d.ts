@@ -13,6 +13,8 @@ export interface UpdateStatus {
   /** 该平台不支持应用内安装（macOS/Linux），弹窗应显示"前往下载"而非"立即更新" */
   manualDownload?: boolean
   percent?: number
+  /** downloaded 时可能携带：安装包没有校验文件（存量 Release），弹窗需警示并在安装前二次确认 */
+  checksumUnavailable?: boolean
   transferred?: number
   total?: number
   bytesPerSecond?: number
@@ -62,12 +64,34 @@ export type StreamDownloadEvent =
   | { type: 'failed'; id: string; error: string }
   | { type: 'cancelled'; id: string }
 
+/**
+ * 已配对扩展的展示信息（不含令牌原文，只有前 8 位预览）。
+ * 与主进程 ExtensionApiServer.listPairedExtensions() 的返回一致，本声明是渲染层唯一的契约处。
+ */
+export interface PairedExtension {
+  extensionId: string
+  extensionName: string
+  origin: string
+  /** 令牌 scope 原值（ExtensionTokenScope 定义在主进程侧，这里按字符串透传） */
+  scopes: string[]
+  /** 配对时间（毫秒时间戳） */
+  createdAt: number
+  /** 最近一次使用时间（毫秒时间戳）；签发后从未使用过时缺省 */
+  lastSeenAt?: number
+  /** 令牌前 8 位，只用于分辨 */
+  tokenPreview: string
+}
+
 export interface ElectronAPI {
   // 应用信息
   getAppVersion: () => Promise<string>
 
   // 浏览器扩展最近一次连接（connection.version 为 null 表示还没连过或旧版扩展不带版本头）
   getExtensionStatus: () => Promise<{ appVersion: string; connection: ExtensionConnection }>
+  // 已配对扩展列表 / 撤销某扩展的全部配对凭据（返回被撤销的条数，0 = 该扩展已没有配对记录）
+  // 读取失败（未授权 / 令牌文件损坏）时返回失败对象，渲染层据此提示而不是显示成"没有已配对扩展"
+  listPairedExtensions: () => Promise<PairedExtension[] | { success: false; error: string }>
+  revokePairedExtension: (extensionId: string) => Promise<number>
   exportTaskTorrent: (gid: string) => Promise<{ success: boolean; path?: string; canceled?: boolean; error?: string }>
   lookupPeerLocations: (ips: string[]) => Promise<Record<string, { country: string; countryCode: string }>>
   webConsoleStatus: () => Promise<{
@@ -100,7 +124,8 @@ export interface ElectronAPI {
 
   // 文件系统操作
   showItemInFolder: (path: string, taskDir?: string) => Promise<{ success: boolean; error?: string }>
-  openPath: (path: string) => Promise<{ success: boolean; error?: string }>
+  /** 打开任务目录：渲染层只传 gid，目录由主进程向引擎 / 历史记录查询 */
+  openTaskDir: (gid: string) => Promise<{ success: boolean; error?: string }>
   openInExplorer: (path: string, taskDir?: string) => Promise<{ success: boolean; error?: string }>
   /** 用系统默认程序打开下载目录内的文件（主进程校验路径边界） */
   openFile: (path: string, taskDir?: string) => Promise<{ success: boolean; error?: string }>
@@ -155,7 +180,7 @@ export interface ElectronAPI {
     hasUpdate?: boolean
     version?: string
     notes?: string
-    alreadyDownloaded?: boolean
+    alreadyDownloaded?: boolean; checksumUnavailable?: boolean
     /** 该平台不支持应用内安装（macOS/Linux），应引导用户去 Release 页 */
     manualDownload?: boolean
     error?: string
@@ -260,14 +285,14 @@ export interface ElectronAPI {
   rssSubsList: () => Promise<{ subscriptions: RssSubscription[] }>
   /** 按 id upsert 订阅；失败返回校验错误文本（名称/URL/正则/区间钳制） */
   rssSubsSave: (subscription: RssSubscription) => Promise<{ success: boolean; subscription?: RssSubscription; error?: string }>
-  rssSubsDelete: (id: string) => Promise<{ success: boolean }>
+  rssSubsDelete: (id: string) => Promise<{ success: boolean; error?: string }>
   /** 立即拉取：items 为本次匹配条目预览（≤20 条，title/link） */
   rssSubsFetchNow: (id: string) => Promise<{ success: boolean; added: number; error?: string; items?: RssFeedItemPreview[] }>
   /** 监听文件夹列表 */
   watchFoldersList: () => Promise<{ folders: WatchFolderConfig[] }>
   /** 按 id upsert 文件夹（path 须真实存在；extensions 归一带点小写） */
   watchFoldersSave: (folder: WatchFolderConfig) => Promise<{ success: boolean; folder?: WatchFolderConfig; error?: string }>
-  watchFoldersDelete: (id: string) => Promise<{ success: boolean }>
+  watchFoldersDelete: (id: string) => Promise<{ success: boolean; error?: string }>
   /** 立即扫描：imported 为本次成功导入的文件数 */
   watchFoldersScanNow: (id: string) => Promise<{ success: boolean; imported: number; error?: string }>
   /** 自动导入日志（新→旧，上限 200 条，RSS 与监听文件夹共用） */

@@ -42,8 +42,20 @@ const DEFAULT_MAX_PER_FETCH = 5
 const MIN_MAX_PER_FETCH = 1
 const MAX_MAX_PER_FETCH = 50
 
-/** include/exclude 正则的长度上限：超长模式几乎必是误粘贴，编译开销也大 */
-const MAX_PATTERN_LENGTH = 200
+/**
+ * include/exclude 正则的长度上限。
+ *
+ * 界面（AutomationView）限制 200 字符，但直接写进 store 的更长模式以前会被静默当作
+ * "无此过滤"——include 失效意味着整个订阅源的条目会被全部下载。所以这里不再拿长度当开关：
+ * 上限内的模式一律照常生效；超过上限的无法编译，记警告并按"没有条目能通过过滤"处理。
+ */
+const MAX_PATTERN_LENGTH = 2_000
+
+/** compilePattern 的"超过长度上限"标记（与 null"无此过滤"区分开） */
+const TOO_LONG_PATTERN = Symbol('too-long')
+
+/** 已提示过"超过长度上限"的过滤正则：每个模式只警告一次，避免逐条目刷日志 */
+const warnedLongPatterns = new Set<string>()
 
 /** 每个订阅的去重键上限（FIFO）：足够覆盖订阅源翻页回看，又不至于无限膨胀 */
 const MAX_SEEN_KEYS = 500
@@ -207,7 +219,13 @@ export class RssSubscriptionService {
     const candidates: FeedItem[] = []
     for (const item of matched) {
       const key = this.itemKey(item)
-      if (!key || seen.has(key)) {
+      if (!key) {
+        // guid/enclosure/link 全空的条目既无从去重、也没有可下载的链接：
+        // 按"没有链接"跳过，而不是记成"重复条目"误导用户
+        logEntries.push(this.buildLogEntry(sub, item, 'skipped', rssError('rss.noLink')))
+        continue
+      }
+      if (seen.has(key)) {
         logEntries.push(this.buildLogEntry(sub, item, 'skipped', rssError('rss.duplicateSkipped')))
         continue
       }
@@ -250,18 +268,28 @@ export class RssSubscriptionService {
     return item.guid || item.enclosureUrl || item.link || ''
   }
 
-  /** include/exclude 过滤：只对 title 匹配；模式编译失败按"无此过滤"处理 */
+  /** include/exclude 过滤：只对 title 匹配；非法模式按"无此过滤"处理，超过长度上限的按"不通过"处理 */
   private matchesFilters(title: string, sub: RssSubscription): boolean {
     const include = this.compilePattern(sub.includePattern)
+    if (include === TOO_LONG_PATTERN) return false
     if (include && !include.test(title)) return false
     const exclude = this.compilePattern(sub.excludePattern)
+    if (exclude === TOO_LONG_PATTERN) return false
     if (exclude && exclude.test(title)) return false
     return true
   }
 
-  /** 编译过滤正则：空/超长/非法一律返回 null（保存时已挡非法正则，这里是双保险） */
-  private compilePattern(pattern: string | undefined): RegExp | null {
-    if (!pattern || pattern.length > MAX_PATTERN_LENGTH) return null
+  /** 编译过滤正则：空/非法返回 null（保存时已挡非法正则，这里是双保险）。
+   *  超过长度上限的返回 TOO_LONG_PATTERN：调用方按"没有条目通过"处理，绝不能静默当作无此过滤 */
+  private compilePattern(pattern: string | undefined): RegExp | typeof TOO_LONG_PATTERN | null {
+    if (!pattern) return null
+    if (pattern.length > MAX_PATTERN_LENGTH) {
+      if (!warnedLongPatterns.has(pattern)) {
+        warnedLongPatterns.add(pattern)
+        logger.warn(`[RssSubscription] 过滤正则超过 ${MAX_PATTERN_LENGTH} 字符，已按"没有条目通过过滤"处理:`, pattern.slice(0, 80) + '…')
+      }
+      return TOO_LONG_PATTERN
+    }
     try {
       return new RegExp(pattern, 'i')
     } catch {
@@ -348,7 +376,15 @@ export class RssSubscriptionService {
               fail(new Error('Too many redirects'))
               return
             }
-            const nextUrl = new URL(res.headers.location, url).toString()
+            let nextUrl: string
+            try {
+              nextUrl = new URL(res.headers.location, url).toString()
+            } catch {
+              // 畸形的 Location（例如 IPv6 括号不闭合）会让 URL 构造抛错。响应回调是异步触发的，
+              // 这里不接住就是一个未捕获异常，外层 Promise 也永远不会落定
+              fail(new Error(`Invalid redirect URL: ${res.headers.location}`))
+              return
+            }
             // 重定向目标同样必须落在 http(s) 上，防协议降级到 file:// 等异常源
             if (!/^https?:\/\//i.test(nextUrl)) {
               fail(new Error(rssError('rss.redirectNotHttp')))

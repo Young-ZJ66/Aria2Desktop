@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  SHUTDOWN_CANCEL_WINDOW_MS,
+  SHUTDOWN_CANCEL_WINDOW_MS, pickLatestCompletedTask,
   evaluateDownloadCompletion,
   shouldCancelPendingShutdown
 } from './downloadCompletion'
@@ -61,5 +61,28 @@ describe('shouldCancelPendingShutdown', () => {
 
   it('没有新增任务时不撤销', () => {
     expect(shouldCancelPendingShutdown(NOW - 10_000, NOW, 0)).toBe(false)
+  })
+})
+
+describe('pickLatestCompletedTask', () => {
+  const completed = [
+    { gid: 'old', dir: 'D:/old' },
+    { gid: 'b1', dir: 'D:/dl-b' },
+    { gid: 'a1', dir: 'D:/dl-a' }
+  ]
+
+  it('取完成顺序里最靠后、且仍在列表中的任务（与列表顺序无关）', () => {
+    expect(pickLatestCompletedTask(['b1', 'a1'], completed)?.gid).toBe('a1')
+    expect(pickLatestCompletedTask(['a1', 'b1'], completed)?.gid).toBe('b1')
+  })
+
+  it('最近完成的任务已被删掉时，退回本批次里次新的任务', () => {
+    const left = completed.filter(task => task.gid !== 'a1')
+    expect(pickLatestCompletedTask(['b1', 'a1'], left)?.gid).toBe('b1')
+  })
+
+  it('本批次任务都不在列表里时返回 undefined，不会挑到别的批次的任务', () => {
+    expect(pickLatestCompletedTask(['x9'], completed)).toBeUndefined()
+    expect(pickLatestCompletedTask([], completed)).toBeUndefined()
   })
 })

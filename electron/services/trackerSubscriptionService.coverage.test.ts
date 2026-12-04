@@ -4,6 +4,7 @@ type Entry =
   | { kind: 'body'; text: string }
   | { kind: 'status'; statusCode: number }
   | { kind: 'redirect'; statusCode: number; location: string }
+  | { kind: 'oversized' }
   | { kind: 'error'; error: Error }
   | { kind: 'res-error'; error: Error }
 
@@ -76,6 +77,24 @@ vi.mock('https', async () => {
         if (entry.kind === 'body') queueMicrotask(() => callback(makeResponse(200, {}, entry.text)))
         else if (entry.kind === 'status') queueMicrotask(() => callback(makeResponse(entry.statusCode, {}, '')))
         else if (entry.kind === 'redirect') queueMicrotask(() => callback(makeResponse(entry.statusCode, { location: entry.location }, '')))
+        else if (entry.kind === 'oversized') {
+          // 超过 5MB 上限的响应：一次性灌入 6MiB，验证服务会掐断连接并拒绝这个源
+          queueMicrotask(() => {
+            const res = new EventEmitter() as Emitter & {
+              statusCode: number
+              headers: Record<string, string>
+              resume: () => void
+              destroy: () => void
+            }
+            res.statusCode = 200
+            res.headers = {}
+            res.resume = () => {}
+            res.destroy = () => {}
+            callback(res)
+            res.emit('data', Buffer.alloc(6 * 1024 * 1024, 1))
+            res.emit('end')
+          })
+        }
         else if (entry.kind === 'res-error') queueMicrotask(() => callback(makeResponse(200, {}, '', entry.error)))
         else queueMicrotask(() => req.emit('error', entry.error))
       }
@@ -149,6 +168,35 @@ describe('TrackerSubscriptionService 拉取的失败细节', () => {
     expect(result.error).toContain('tracker.unsupportedUrl')
     expect(h.calls).toHaveLength(1)
     expect(applyTrackerList).not.toHaveBeenCalled()
+  })
+
+
+  it('重定向的 Location 无法解析时按该源失败处理，不在响应回调里抛出异常', async () => {
+    h.plan = [{ kind: 'redirect', statusCode: 302, location: 'https://[::1' }]
+    const { service, applyTrackerList } = makeService({ trackerSubscription: { autoUpdate: false } })
+
+    const result = await service.update(true, [SOURCE])
+
+    expect(result.success).toBe(false)
+    expect(result.error).toContain('Invalid redirect')
+    expect(applyTrackerList).not.toHaveBeenCalled()
+  })
+
+  it('响应超过 5MB 时掐断连接并按该源失败处理，其它源照常写入', async () => {
+    h.plan = [{ kind: 'oversized' }]
+    const failed = makeService({ trackerSubscription: { autoUpdate: false } })
+    const failedResult = await failed.service.update(true, [SOURCE])
+    expect(failedResult.success).toBe(false)
+    expect(failedResult.error).toBe('Response too large')
+    expect(failed.applyTrackerList).not.toHaveBeenCalled()
+
+    h.plan = [{ kind: 'oversized' }, { kind: 'body', text: 'udp://b.example:1337/announce' }]
+    const { service, applyTrackerList } = makeService({ trackerSubscription: { autoUpdate: false } })
+    const result = await service.update(true, [SOURCE, SOURCE_B])
+
+    expect(result.success).toBe(true)
+    expect(result.count).toBe(1)
+    expect(applyTrackerList).toHaveBeenCalledWith('udp://b.example:1337/announce')
   })
 
   it('响应流中途出错按该源失败处理，其它源照常写入', async () => {

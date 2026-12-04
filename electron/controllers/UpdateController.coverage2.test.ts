@@ -560,18 +560,24 @@ describe('下载过程中的边界', () => {
     expect(fsReal.readFileSync(filePath, 'utf-8')).toBe(INSTALLER_CONTENT)
   })
 
-  it('206 起点与本地不一致时截断重下', async () => {
+  it('206 起点与本地不一致时丢弃半截文件、不带 Range 从头重下一次', async () => {
     const filePath = path.join(h.state.tempDir, 'resume-mismatch.download')
     fsReal.writeFileSync(filePath, 'partial')
     h.state.plans = [
+      // 远端文件已变：对 bytes=7- 的续传请求回了一个从 0 开始的 206，内容不能当成完整安装包
       { kind: 'response', statusCode: 206, headers: { 'content-range': 'bytes 0-9/10', 'content-length': '10' }, chunks: ['0123456789'] },
-      bodyPlan(sha256Of('0123456789'))
+      bodyPlan(INSTALLER_CONTENT, { 'content-length': String(Buffer.byteLength(INSTALLER_CONTENT)) }),
+      bodyPlan(sha256Of(INSTALLER_CONTENT))
     ]
     const { UpdateController } = await loadController()
     const controller = createController(UpdateController)
-    await internals(controller).downloadWithRedirects(DOWNLOAD_URL, filePath, '1.5.0', DOWNLOAD_URL, 0)
-    expect(fsReal.readFileSync(filePath, 'utf-8')).toBe('0123456789')
-    expect(h.send).toHaveBeenCalledWith('update:status', { state: 'downloading', percent: 100, transferred: 10, total: 10 })
+    const result = await internals(controller).downloadWithRedirects(DOWNLOAD_URL, filePath, '1.5.0', DOWNLOAD_URL, 0)
+    expect(result).toEqual({})
+    expect(fsReal.readFileSync(filePath, 'utf-8')).toBe(INSTALLER_CONTENT)
+    // 第一次带 Range 续传；起点对不上后第二次不带 Range 从头下；第三次是校验文件
+    expect((h.state.requests[0] as { headers: Record<string, string> }).headers.Range).toBe('bytes=7-')
+    expect((h.state.requests[1] as { headers: Record<string, string> }).headers.Range).toBeUndefined()
+    expect(h.state.requests).toHaveLength(3)
   })
 
   it('206 起点一致时追加续传', async () => {
@@ -861,17 +867,21 @@ describe('补测：状态文件、平台分支与异常类型', () => {
     expect(h.info).toHaveBeenCalledWith('[UpdateController] 差量更新不可用，回落全量下载:', 'delta-plain')
   })
 
-  it('206 响应缺少 content-range 时按全量重下', async () => {
+  it('206 响应缺少 content-range 时无法判断起点：丢弃半截、不带 Range 从头重下', async () => {
     const filePath = path.join(h.state.tempDir, 'no-range-206.download')
     fsReal.writeFileSync(filePath, 'partial')
     h.state.plans = [
       { kind: 'response', statusCode: 206, headers: { 'content-length': '5' }, chunks: ['12345'] },
+      bodyPlan('12345', { 'content-length': '5' }),
       bodyPlan(sha256Of('12345'))
     ]
     const { UpdateController } = await loadController()
     const controller = createController(UpdateController)
     await internals(controller).downloadWithRedirects(DOWNLOAD_URL, filePath, '1.5.0', DOWNLOAD_URL, 0)
     expect(fsReal.readFileSync(filePath, 'utf-8')).toBe('12345')
+    // 第一次续传响应被丢弃；第二次不带 Range 从头下载
+    expect(h.state.requests).toHaveLength(3)
+    expect((h.state.requests[1] as { headers: Record<string, string> }).headers.Range).toBeUndefined()
   })
 
   it('206 续传但 content-range 缺少总大小时 total 为 0', async () => {

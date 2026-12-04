@@ -30,6 +30,11 @@ export interface RouteHost {
   presentedCredential(req: http.IncomingMessage): { token: string; sessionId: string | null }
   /** Host 头是否属于本机监听地址（0.0.0.0 模式下防 DNS rebinding） */
   isAllowedHostHeader(hostHeader: string): boolean
+  /**
+   * 反向代理场景下请求对外呈现的 Host（trustProxy 且对端为回环时取 X-Forwarded-Host / 原始 Host）；
+   * 不适用（直连、未信任代理、对端不是回环）返回 null，调用方照旧用原始 Host 头。
+   */
+  forwardedHostHeader(req: http.IncomingMessage): string | null
   /** /api/session 的处理（返回 true 表示已写完响应） */
   handleSession(req: http.IncomingMessage, res: http.ServerResponse, ip: string): Promise<boolean>
   /** 记录令牌最近使用时间（节流写盘） */
@@ -76,14 +81,19 @@ export async function handleConsoleRequest(
     return
   }
 
-  const hostHeader = String(req.headers.host || '').trim()
+  const rawHostHeader = String(req.headers.host || '').trim()
+  // 经反向代理终止 TLS 时浏览器地址栏是外部域名，与回环监听地址不同：服务器确认这是可信代理
+  // 转发的请求后，Host 校验与同源比较都改按它对外呈现的 Host 进行（见 WebConsoleServer.forwardedHostHeader）。
+  const proxiedHostHeader = host.forwardedHostHeader(req)
+  const hostHeader = proxiedHostHeader ?? rawHostHeader
   const hostname = hostHeaderHostname(hostHeader)
   if (!hostname) {
     host.record(ip, 'deny', 'Host 无法解析', false)
     host.sendJson(res, 400, { ok: false, error: 'invalid_host', code: 'invalid_host' })
     return
   }
-  if (!host.isAllowedHostHeader(hostHeader)) {
+  // 代理转发的请求不套用本机地址名单：那是对直连请求防 DNS rebinding 的约束，代理请求不经过这条路径
+  if (proxiedHostHeader === null && !host.isAllowedHostHeader(hostHeader)) {
     // 绑定 0.0.0.0 时 Host 必须命中本机地址：否则 DNS rebinding 可以把恶意域名解析到本机
     host.record(ip, 'deny', `Host 不在允许列表: ${hostname}`, false)
     host.sendJson(res, 403, { ok: false, error: 'invalid_host', code: 'invalid_host' })
@@ -299,6 +309,9 @@ export async function handleConsoleRequest(
     const publicError = status === 500 ? 'Internal server error' : raw
     if (status === 500) host.logError('[WebConsole] Request failed:', error)
     host.record(ip, 'error', publicError, false)
+    // 注意 413 不要加 Connection: close：请求体还没读完就关连接，内核会对未读数据回 RST，
+    // 客户端在读到响应前就被重置（只剩 socket hang up / ECONNRESET）。保持 keep-alive，
+    // 剩余请求体由 Node 丢弃，连接读完请求体后照常复用。
     host.sendJson(res, status, {
       ok: false,
       error: publicError,

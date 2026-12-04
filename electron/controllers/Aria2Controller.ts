@@ -212,11 +212,14 @@ export class Aria2Controller {
        * 再次完成后**又触发一次"下载完成"通知与动作**（用户看到的是"重启后又通知一遍、又退出一遍"）。
        * 因此先显式 saveSession 落盘，再请求关闭——这样会话是否保住就与 shutdown 的响应无关了。
        */
-      this.aria2Manager.setGracefulShutdown(async () => {
+      this.aria2Manager.setGracefulShutdown(async (runningRpc) => {
+        // 与运行中的引擎通信一律用它**启动时**的端口/密钥：改过端口/密钥之后设置里已是新值，
+        // 但旧进程要到随后的自动重启才换掉；按新值发，保存与关闭都会落空，进程管理器只能回退成强杀。
+        const rpc = runningRpc ?? this.getEngineRpc()
         // 第一步：显式保存会话（幂等；这是会正常返回的普通 RPC，比 shutdown 可靠）。
         // 瞬时失败会自动重试一次，详见 saveSessionWithRetry。
         const saveStartedAt = Date.now()
-        const save = await this.saveSessionWithRetry(2000)
+        const save = await this.saveSessionWithRetry(2000, rpc)
         const saveElapsed = Date.now() - saveStartedAt
 
         if (save.ok) {
@@ -235,7 +238,7 @@ export class Aria2Controller {
         }
 
         // 第二步：请求 aria2 关闭（会话此时已落盘）
-        const { port, secret } = this.getRpcSettings()
+        const { port, secret } = rpc
         const shutdownStartedAt = Date.now()
         try {
           await callAria2Rpc({ port, secret, method: 'aria2.shutdown', timeoutMs: 3000 })
@@ -305,6 +308,18 @@ export class Aria2Controller {
 
   public getManager(): Aria2ProcessManager | null {
     return this.aria2Manager
+  }
+
+  /**
+   * 与"运行中的引擎"通信应当使用的 RPC 端口/密钥。
+   *
+   * 以进程管理器记录的"该进程启动时实际监听的端口/密钥"为准：改端口/密钥后设置里已经是新值，
+   * 但旧进程要到 1.5 秒后的自动重启才换掉。这段窗口里保存会话、请求关闭必须按旧值发给旧进程，
+   * 否则请求落空，stop() 会回退成进程信号关闭（Windows 上即强杀、会话不保存）。
+   * 引擎没在运行（或尚未记录到启动配置）时退回设置里的当前值。
+   */
+  private getEngineRpc(): { port: number; secret: string } {
+    return this.aria2Manager?.getRunningRpc() ?? this.getRpcSettings()
   }
 
   /**
@@ -437,9 +452,11 @@ export class Aria2Controller {
    * 调用方据此把日志降级为 info（避免"可能丢失未完成任务"的虚假警报）。
    */
   private async saveSessionWithRetry(
-    timeoutMs: number
+    timeoutMs: number,
+    rpc?: { port: number; secret: string }
   ): Promise<{ ok: boolean; error?: unknown; nothingToSave: boolean }> {
-    const { port, secret } = this.getRpcSettings()
+    // 未显式指定时按"运行中引擎"的端口/密钥（见 getEngineRpc），而不是设置里的当前值
+    const { port, secret } = rpc ?? this.getEngineRpc()
     let lastError: unknown
 
     for (let attempt = 1; attempt <= 2; attempt++) {
@@ -560,7 +577,8 @@ export class Aria2Controller {
   public requestShutdown(): void {
     // 置位后退出兜底不再强杀：aria2 收到 shutdown 会自行保存会话并退出，强杀会截断会话文件
     this.shutdownRequested = true
-    const { port, secret } = this.getRpcSettings()
+    // 按运行中引擎实际监听的端口/密钥发请求（改过端口后设置里可能已是新值）
+    const { port, secret } = this.getEngineRpc()
     void callAria2Rpc({ port, secret, method: 'aria2.shutdown', timeoutMs: 3000 })
       .then(() => logger.info('已请求 aria2 关闭（不等进程退出，用于立即退出场景）'))
       .catch((error) => {
@@ -583,7 +601,8 @@ export class Aria2Controller {
     if (!manager) {
       return { success: true, forced: false, timedOut: false, processExited: true, portReleased: true, waitedMs: 0 }
     }
-    const { port } = this.getRpcSettings()
+    // 等的是旧引擎**实际占用**的端口：改过端口后设置里已是新值，按新端口等不到旧引擎释放
+    const { port } = this.getEngineRpc()
     const service = new EngineShutdownService({
       getProcessManager: () => manager,
       getPort: () => port,
@@ -647,7 +666,8 @@ export class Aria2Controller {
       if (!this.aria2Manager) return { success: false, error: engineError('engine.managerUninitialized') }
       this.aria2Manager.saveGlobalOptionsToConfig({ 'bt-tracker': csv })
       // 尽力立即生效：bt-tracker 为运行时可变全局选项，失败时配置已持久化、重启后仍有效
-      const { port, secret } = this.getRpcSettings()
+      // 下发对象是运行中的引擎，按它启动时的端口/密钥发送（见 getEngineRpc）
+      const { port, secret } = this.getEngineRpc()
       void callAria2Rpc({ port, secret, method: 'aria2.changeGlobalOption', params: [{ 'bt-tracker': csv }] })
         .catch(() => {})
       return { success: true }

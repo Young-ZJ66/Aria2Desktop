@@ -270,6 +270,57 @@ describe('rename 动作', () => {
 
     expect(fs.statSync(source).mtimeMs).toBe(before)
   })
+
+  it('目标名已被其它文件占用时加序号，绝不覆盖已有文件', async () => {
+    const source = writeFile('clip.mkv', 'new')
+    writeFile('renamed.mkv', 'existing')
+    setSettings({ completionRules: [rule([{ type: 'rename', pattern: 'renamed' }])] })
+
+    await applyCompletionRulesForTask({ status: 'complete', dir: tmpDir, files: [source] })
+
+    expect(fs.readFileSync(path.join(tmpDir, 'renamed.mkv'), 'utf8')).toBe('existing')
+    expect(fs.readFileSync(path.join(tmpDir, 'renamed (1).mkv'), 'utf8')).toBe('new')
+  })
+
+  it('改名后，同一规则里的后续动作与后续规则都使用新路径', async () => {
+    const source = writeFile('clip.mkv')
+    const renamed = path.join(tmpDir, 'renamed.mkv')
+    setSettings({
+      completionRules: [
+        rule([
+          { type: 'rename', pattern: 'renamed' },
+          { type: 'webhook', url: 'https://example.com/hook' },
+          { type: 'extract' }
+        ]),
+        rule([{ type: 'open' }], { id: 'r2', name: 'second-rule' })
+      ]
+    })
+
+    await applyCompletionRulesForTask({ status: 'complete', dir: tmpDir, files: [source] })
+
+    expect(fs.existsSync(renamed)).toBe(true)
+    expect(state.enqueued[0]?.payload.files).toEqual([renamed])
+    expect(state.extractCalls).toEqual([renamed])
+    expect(state.shellCalls).toEqual([renamed])
+  })
+
+  it('aria2 任务（相对路径）改名后，后续规则从新路径移动文件', async () => {
+    const source = writeFile('clip.mkv', 'payload')
+    const target = path.join(tmpDir, 'library')
+    setSettings({
+      completionRules: [
+        rule([{ type: 'rename', pattern: 'renamed' }]),
+        rule([{ type: 'move', targetDir: target }], { id: 'r2', name: 'second-rule' })
+      ]
+    })
+    state.rpcPlan.push({ gid: 'gid-1', status: 'complete', dir: tmpDir, files: [{ path: 'clip.mkv' }] })
+
+    await applyCompletionRules('gid-1')
+
+    expect(fs.readFileSync(path.join(target, 'renamed.mkv'), 'utf8')).toBe('payload')
+    expect(fs.existsSync(source)).toBe(false)
+    expect(state.logs.warn).toEqual([])
+  })
 })
 
 describe('open 与 notify 动作', () => {

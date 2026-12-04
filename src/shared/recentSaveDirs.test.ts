@@ -32,6 +32,16 @@ describe('pushRecentSaveDir', () => {
     expect(recent[recent.length - 1]).toBe('D:/dir-3')
   })
 
+  it('类 Unix 路径区分大小写：/home/Alice 与 /home/alice 是两个目录，各占一条', () => {
+    expect(pushRecentSaveDir(['/home/Alice', '/home/alice'], '/home/Alice')).toEqual(['/home/Alice', '/home/alice'])
+    expect(pushRecentSaveDir(['/srv/data'], '/srv/Data')).toEqual(['/srv/Data', '/srv/data'])
+  })
+
+  it('Windows 盘符路径与 UNC 路径不区分大小写', () => {
+    expect(pushRecentSaveDir(['D:\\Data'], 'd:/data/')).toHaveLength(1)
+    expect(pushRecentSaveDir(['//Server/Share/Downloads'], '//server/share/downloads')).toHaveLength(1)
+  })
+
   it('不修改入参数组', () => {
     const recent = ['D:/a']
     pushRecentSaveDir(recent, 'D:/b')

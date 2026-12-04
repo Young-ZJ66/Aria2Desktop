@@ -8,6 +8,7 @@ import { PluginManager } from '../services/pluginManager'
 import { PluginMarketService } from '../services/pluginMarketService'
 import { HistoryDatabase } from '../services/historyDatabase'
 import type { ExtensionConnection } from '../../src/shared/extensionVersion'
+import type { ExtensionApiServer } from '../services/extensionApiServer'
 import type { StoreData } from '../types/store'
 import { type IpcHandlerContext } from './ipc/shared'
 import { registerAppHandlers } from './ipc/appHandlers'
@@ -40,6 +41,8 @@ export class IpcController {
   private historyDatabase: HistoryDatabase | null = null
   /** 浏览器扩展最近连接取值器：由 main 在构造扩展接口服务后注入（见 attachExtensionStatusProvider） */
   private extensionConnectionProvider: (() => ExtensionConnection) | null = null
+  /** 扩展接口服务取值器：同样由 main 在构造扩展接口服务后注入（见 attachExtensionApiServerProvider） */
+  private extensionApiServerProvider: (() => ExtensionApiServer) | null = null
 
   constructor(
     windowController: WindowController,
@@ -64,6 +67,11 @@ export class IpcController {
    */
   public attachExtensionStatusProvider(provider: () => ExtensionConnection): void {
     this.extensionConnectionProvider = provider
+  }
+
+  /** 注入扩展接口服务取值器（设置页「已配对扩展」列表与撤销用），注入时机与原因同上 */
+  public attachExtensionApiServerProvider(provider: () => ExtensionApiServer): void {
+    this.extensionApiServerProvider = provider
   }
 
   /** 关闭插件管理器与应用退出时的收尾（应用退出时调用） */
@@ -114,7 +122,9 @@ export class IpcController {
       pluginMarket: this.pluginMarket,
       getMainWindow: this.windowRef,
       getExtensionConnection: () => this.extensionConnectionProvider?.() ?? null,
+      getExtensionApiServer: () => this.extensionApiServerProvider?.() ?? null,
       setHistoryDatabase: (db: HistoryDatabase | null) => { this.historyDatabase = db },
+      getHistoryDatabase: () => this.historyDatabase,
       // 直接转调 ipcSecurity：来源校验仍由工厂在结构上保证，域模块不自己拼校验逻辑
       handle: registerSecureHandler,
       listen: registerSecureListener

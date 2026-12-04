@@ -265,6 +265,7 @@ vi.mock('../services/historyDatabase', () => ({
   HistoryDatabase: class FakeHistoryDatabase {
     enabled = true
     loadAll = vi.fn(async () => ({ tasks: {} }))
+    getOne = vi.fn((): Record<string, unknown> | null => null)
     saveAll = vi.fn(async () => ({ success: true }))
     saveOne = vi.fn(async () => ({ success: true }))
     deleteMany = vi.fn(async () => ({ success: true }))
@@ -652,12 +653,51 @@ describe('外链与文件操作边界', () => {
     expect(fsKey(state.shellCalls[0].arg)).toBe(file)
   })
 
-  it('open-path 只接受绝对目录并拒绝 UNC', async () => {
+
+  it('open-task-dir 只打开引擎登记的任务目录，而不是渲染层给的路径', async () => {
     const handlers = await registered()
-    expect(await handlers.get('open-path')!({}, 'relative/dir')).toEqual({ success: false, error: 'Path not allowed' })
-    expect(await handlers.get('open-path')!({}, '\\\\server\\share')).toEqual({ success: false, error: 'Path not allowed' })
-    state.dirs.add('E:/downloads')
-    expect(await handlers.get('open-path')!({}, path.resolve('E:/downloads'))).toEqual({ success: true })
+    const gid = '0123456789abcdef'
+    expect(await handlers.get('open-task-dir')!({}, 'not-a-gid')).toEqual({ success: false, error: 'Invalid gid' })
+    expect(state.rpcCalls).toHaveLength(0)
+    state.rpcPlan['aria2.tellStatus'] = () => Promise.resolve({ dir: path.resolve('E:/downloads/sub') })
+    state.dirs.add('E:/downloads/sub')
+    expect(await handlers.get('open-task-dir')!({}, gid)).toEqual({ success: true })
+    expect(state.rpcCalls[0].method).toBe('aria2.tellStatus')
+    expect(state.rpcCalls[0].params[0]).toBe(gid)
+    expect(fsKey(state.shellCalls[0].arg)).toBe('E:/downloads/sub')
+  })
+
+  it('open-task-dir 拒绝引擎给出的相对/UNC/非目录路径', async () => {
+    const handlers = await registered()
+    const gid = '0123456789abcdef'
+    state.rpcPlan['aria2.tellStatus'] = () => Promise.resolve({ dir: 'relative/dir' })
+    expect(await handlers.get('open-task-dir')!({}, gid)).toEqual({ success: false, error: 'Path not allowed' })
+    state.rpcPlan['aria2.tellStatus'] = () => Promise.resolve({ dir: '\\\\server\\share' })
+    expect(await handlers.get('open-task-dir')!({}, gid)).toEqual({ success: false, error: 'Path not allowed' })
+    state.files.add('E:/downloads/a.zip')
+    state.rpcPlan['aria2.tellStatus'] = () => Promise.resolve({ dir: path.resolve('E:/downloads/a.zip') })
+    expect(await handlers.get('open-task-dir')!({}, gid)).toEqual({ success: false, error: 'Only directories can be opened' })
+    expect(state.shellCalls).toHaveLength(0)
+    state.rpcPlan['aria2.tellStatus'] = () => Promise.resolve({})
+    expect(await handlers.get('open-task-dir')!({}, gid)).toEqual({ success: false, error: 'Task directory not found' })
+  })
+
+  it('引擎不认识的 gid（重启后从历史记录恢复的任务）改用历史记录里的目录', async () => {
+    const handlers = await registered()
+    const gid = '0123456789abcdef'
+    state.rpcPlan['aria2.tellStatus'] = () => Promise.reject(new Error('is not found'))
+    const history = state.history as unknown as { getOne: ReturnType<typeof vi.fn> }
+    history.getOne.mockReturnValueOnce({ dir: path.resolve('E:/downloads/sub') })
+    state.dirs.add('E:/downloads/sub')
+    expect(await handlers.get('open-task-dir')!({}, gid)).toEqual({ success: true })
+    expect(history.getOne).toHaveBeenCalledWith(gid)
+    expect(fsKey(state.shellCalls[0].arg)).toBe('E:/downloads/sub')
+    // 历史记录里也没有、或记录的目录已不存在：如实返回失败，不去猜目录
+    history.getOne.mockReturnValueOnce(null)
+    expect(await handlers.get('open-task-dir')!({}, gid)).toEqual({ success: false, error: 'Task directory not found' })
+    history.getOne.mockReturnValueOnce({ dir: path.resolve('E:/downloads/gone') })
+    expect(await handlers.get('open-task-dir')!({}, gid)).toEqual({ success: false, error: 'Path not found' })
+    expect(state.shellCalls).toHaveLength(1)
   })
 
   it('delete-files 拒绝下载根之外的任务目录', async () => {
@@ -873,6 +913,12 @@ describe('对等节点地理信息与扩展状态', () => {
       connection: { version: null, lastSeenAt: null }
     })
   })
+
+  it('extension-list-paired / extension-revoke 在未注入扩展接口服务时给出空结果', async () => {
+    const handlers = await registered()
+    expect(await handlers.get('extension-list-paired')!({})).toEqual([])
+    expect(await handlers.get('extension-revoke')!({}, 'abc')).toBe(0)
+  })
 })
 describe('应用退出与状态注入', () => {
   it('shutdown 关闭历史库、停插件管理器与每日复查', async () => {
@@ -893,6 +939,33 @@ describe('应用退出与状态注入', () => {
       appVersion: '1.5.0',
       connection: { version: '1.2.3', lastSeenAt: 1_760_000_000_000 }
     })
+  })
+
+  it('注入扩展接口服务后 extension-list-paired / extension-revoke 走注入实现', async () => {
+    const { controller } = await loadController()
+    const revokeExtension = vi.fn(() => 2)
+    controller.attachExtensionApiServerProvider((() => ({
+      listPairedExtensions: () => [{ extensionId: 'abc', tokenPreview: '12345678' }],
+      revokeExtension
+    })) as unknown as Parameters<typeof controller.attachExtensionApiServerProvider>[0])
+    controller.registerHandlers()
+    expect(await state.handlers.get('extension-list-paired')!({})).toEqual([{ extensionId: 'abc', tokenPreview: '12345678' }])
+    expect(await state.handlers.get('extension-revoke')!({}, 'abc')).toBe(2)
+    expect(revokeExtension).toHaveBeenCalledWith('abc')
+  })
+
+  it('extension-revoke 忽略非字符串参数；列表读取抛错时返回失败对象而不是空数组', async () => {
+    const { controller } = await loadController()
+    const revokeExtension = vi.fn(() => 1)
+    controller.attachExtensionApiServerProvider((() => ({
+      listPairedExtensions: () => { throw new Error('token file corrupt') },
+      revokeExtension
+    })) as unknown as Parameters<typeof controller.attachExtensionApiServerProvider>[0])
+    controller.registerHandlers()
+    expect(await state.handlers.get('extension-revoke')!({}, { id: 'abc' })).toBe(0)
+    expect(await state.handlers.get('extension-revoke')!({}, '')).toBe(0)
+    expect(revokeExtension).not.toHaveBeenCalled()
+    expect(await state.handlers.get('extension-list-paired')!({})).toEqual({ success: false, error: 'token file corrupt' })
   })
 
   it('导入需要重启的引擎设置时通知渲染层', async () => {
@@ -981,17 +1054,13 @@ describe('文件对话框与资源管理器', () => {
     })
   })
 
-  it('open-path 拒绝空路径与不存在的目录', async () => {
+  it('open-task-dir 透传 shell 返回的错误文案', async () => {
     const handlers = await registered()
-    expect(await handlers.get('open-path')!({}, '  ')).toEqual({ success: false, error: 'Invalid path' })
-    expect(await handlers.get('open-path')!({}, path.resolve('E:/downloads/none'))).toEqual({ success: false, error: 'Path not found' })
-  })
-
-  it('open-path 透传 shell 返回的错误文案', async () => {
-    const handlers = await registered()
+    const gid = '0123456789abcdef'
+    state.rpcPlan['aria2.tellStatus'] = () => Promise.resolve({ dir: path.resolve('E:/downloads') })
     state.dirs.add('E:/downloads')
     state.openPathError = 'no handler'
-    expect(await handlers.get('open-path')!({}, path.resolve('E:/downloads'))).toEqual({ success: false, error: 'no handler' })
+    expect(await handlers.get('open-task-dir')!({}, gid)).toEqual({ success: false, error: 'no handler' })
   })
 
   it('download-probe-filename 与 resolve-download-conflict 透传给工具函数', async () => {

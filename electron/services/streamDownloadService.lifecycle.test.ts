@@ -143,6 +143,7 @@ const {
   pauseStreamDownload,
   resumeStreamDownload,
   startStreamDownload,
+  sweepStaleStreamTempFiles,
   updateStreamTask
 } = await import('./streamDownloadService')
 
@@ -906,5 +907,141 @@ describe('进程句柄缺失与退出兜底', () => {
 
     expect(pauseStreamDownload(started.id!)).toBe(false)
     expect(state.logs.warn.some((line) => String(line).includes('暂停流媒体下载失败'))).toBe(true)
+  })
+})
+
+describe('残留清扫：上次异常退出留下的临时目录与标记文件', () => {
+  const OWNER_FILE = '.aria2desktop-owner.json'
+
+  function leftoverDir(name: string, owner?: unknown): string {
+    const dir = path.join(state.tempRoot, name)
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, 'part-01.part'), 'half-downloaded')
+    if (owner !== undefined) fs.writeFileSync(path.join(dir, OWNER_FILE), JSON.stringify(owner), 'utf8')
+    return dir
+  }
+
+  function ageOfFile(target: string, hoursAgo: number): void {
+    const stamp = new Date(Date.now() - hoursAgo * 3600 * 1000)
+    fs.utimesSync(target, stamp, stamp)
+  }
+
+  function streamDirs(): string[] {
+    return fs.readdirSync(state.tempRoot).filter((name) => name.startsWith('aria2desktop-stream-'))
+  }
+
+  it('崩溃后遗留的临时目录连同它登记的标记文件一起清掉', () => {
+    const dir = leftoverDir('aria2desktop-stream-crashed', {
+      pid: 999999,
+      createdAt: 1,
+      markers: ['ytdlp-final-sd-abc-1234.txt', 'ytdlp-title-sd-abc-1234.txt']
+    })
+    // 标记文件故意保持「很新」：归属进程已经不在了，不该再等宽限期
+    fs.writeFileSync(path.join(state.tempRoot, 'ytdlp-final-sd-abc-1234.txt'), '')
+    fs.writeFileSync(path.join(state.tempRoot, 'ytdlp-title-sd-abc-1234.txt'), '')
+
+    const result = sweepStaleStreamTempFiles({ isProcessAlive: () => false })
+
+    expect(result).toEqual({ removedDirs: 1, removedFiles: 2 })
+    expect(fs.existsSync(dir)).toBe(false)
+    expect(fs.existsSync(path.join(state.tempRoot, 'ytdlp-final-sd-abc-1234.txt'))).toBe(false)
+    expect(fs.existsSync(path.join(state.tempRoot, 'ytdlp-title-sd-abc-1234.txt'))).toBe(false)
+  })
+
+  it('仍属于存活实例的临时目录与标记文件一律不动', () => {
+    const dir = leftoverDir('aria2desktop-stream-live', {
+      pid: 4242,
+      createdAt: 1,
+      markers: ['ytdlp-final-sd-live-1.txt', 'ytdlp-title-sd-live-1.txt']
+    })
+    fs.writeFileSync(path.join(state.tempRoot, 'ytdlp-final-sd-live-1.txt'), '')
+    fs.writeFileSync(path.join(state.tempRoot, 'ytdlp-title-sd-live-1.txt'), '')
+    ageOfFile(dir, 48)
+
+    const result = sweepStaleStreamTempFiles({ isProcessAlive: () => true })
+
+    expect(result).toEqual({ removedDirs: 0, removedFiles: 0 })
+    expect(fs.existsSync(dir)).toBe(true)
+    expect(fs.existsSync(path.join(state.tempRoot, 'ytdlp-final-sd-live-1.txt'))).toBe(true)
+  })
+
+  it('归属进程 pid 与本进程相同但不是活动任务：视为上次运行留下的残留', () => {
+    const dir = leftoverDir('aria2desktop-stream-ownpid', { pid: process.pid, createdAt: 1, markers: [] })
+
+    const result = sweepStaleStreamTempFiles({ isProcessAlive: () => true })
+
+    expect(result).toEqual({ removedDirs: 1, removedFiles: 0 })
+    expect(fs.existsSync(dir)).toBe(false)
+  })
+
+  it('活动任务自己的临时目录与标记文件不碰', async () => {
+    const started = await startStreamDownload(makeRequest(), makeEvents().onEvent)
+    writeFinalPathFile(started.id!, ['/out/a.mp4'])
+    writeTitleFile(started.id!, '标题')
+    expect(streamDirs()).toHaveLength(1)
+
+    const result = sweepStaleStreamTempFiles({ isProcessAlive: () => false })
+
+    expect(result).toEqual({ removedDirs: 0, removedFiles: 0 })
+    expect(streamDirs()).toHaveLength(1)
+    expect(fs.existsSync(path.join(state.tempRoot, 'ytdlp-final-' + started.id! + '.txt'))).toBe(true)
+    expect(fs.existsSync(path.join(state.tempRoot, 'ytdlp-title-' + started.id! + '.txt'))).toBe(true)
+  })
+
+  it('没有归属信息的目录与旧命名的标记文件：超过宽限期才清理，太新的先留着', () => {
+    const oldDir = leftoverDir('aria2desktop-stream-legacy')
+    const freshDir = leftoverDir('aria2desktop-stream-fresh')
+    ageOfFile(oldDir, 2)
+    const oldMarker = path.join(state.tempRoot, 'ytdlp-final-sd-legacy-1.txt')
+    const freshMarker = path.join(state.tempRoot, 'ytdlp-title-sd-fresh-1.txt')
+    fs.writeFileSync(oldMarker, '')
+    fs.writeFileSync(freshMarker, '')
+    ageOfFile(oldMarker, 48)
+
+    const result = sweepStaleStreamTempFiles({ isProcessAlive: () => true })
+
+    expect(result).toEqual({ removedDirs: 1, removedFiles: 1 })
+    expect(fs.existsSync(oldDir)).toBe(false)
+    expect(fs.existsSync(oldMarker)).toBe(false)
+    expect(fs.existsSync(freshDir)).toBe(true)
+    expect(fs.existsSync(freshMarker)).toBe(true)
+  })
+
+  it('无关的文件与目录不在清扫范围内', () => {
+    const unrelatedDir = makeDir('temp/other-tool-dir')
+    const unrelatedFile = path.join(state.tempRoot, 'ytdlp-notes.txt')
+    fs.writeFileSync(unrelatedFile, '')
+    ageOfFile(unrelatedFile, 72)
+
+    const result = sweepStaleStreamTempFiles({ isProcessAlive: () => false })
+
+    expect(result).toEqual({ removedDirs: 0, removedFiles: 0 })
+    expect(fs.existsSync(unrelatedDir)).toBe(true)
+    expect(fs.existsSync(unrelatedFile)).toBe(true)
+  })
+
+  it('新建的临时目录会记下归属进程与标记文件名', async () => {
+    const started = await startStreamDownload(makeRequest(), makeEvents().onEvent)
+    const dir = path.join(state.tempRoot, streamDirs()[0])
+    const owner = JSON.parse(fs.readFileSync(path.join(dir, OWNER_FILE), 'utf8'))
+
+    expect(owner.pid).toBe(process.pid)
+    expect(owner.markers).toEqual([
+      'ytdlp-final-' + started.id! + '.txt',
+      'ytdlp-title-' + started.id! + '.txt'
+    ])
+  })
+
+  it('启动第一条流媒体下载前自动清扫一次残留', async () => {
+    const dir = leftoverDir('aria2desktop-stream-before-start', { pid: 999999, createdAt: 1, markers: [] })
+
+    // 全新的模块实例：自动清扫每个进程只做一次，前面的用例早已把那一次用掉
+    vi.resetModules()
+    const fresh = await import('./streamDownloadService')
+    expect(fs.existsSync(dir)).toBe(true)
+
+    await fresh.startStreamDownload(makeRequest(), makeEvents().onEvent)
+
+    expect(fs.existsSync(dir)).toBe(false)
   })
 })

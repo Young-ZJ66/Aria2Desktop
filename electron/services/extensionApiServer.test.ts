@@ -980,12 +980,23 @@ describe('/api/pair 配对', () => {
   })
 
   it('用户点拒绝时不签发 token', async () => {
-    h.state.pairResponse = 1
+    // 确认框三个按钮：0 = 允许（不含删除）、1 = 允许并可删除任务、2 = 拒绝
+    h.state.pairResponse = 2
     await makeServer()
     const res = await call({ method: 'POST', url: '/api/pair', headers: { origin: EXTENSION_ORIGIN } }, { name: '测试扩展' })
     expect(res.status).toBe(403)
     expect(json(res)).toMatchObject({ code: 'pairing_denied' })
     expect(h.state.added).toHaveLength(0)
+  })
+
+  it('用户选择「允许并可删除任务」时签发含 tasks:delete 的 token', async () => {
+    h.state.pairResponse = 1
+    await makeServer()
+    const res = await call({ method: 'POST', url: '/api/pair', headers: { origin: EXTENSION_ORIGIN } }, { name: '测试扩展' })
+    expect(res.status).toBe(200)
+    expect(h.state.added).toHaveLength(1)
+    expect(h.state.added[0]?.scopes).toEqual(['download:add', 'tasks:read', 'tasks:control', 'tasks:delete', 'stream:control'])
+    expect(json(res)).toMatchObject({ ok: true, scopes: ['download:add', 'tasks:read', 'tasks:control', 'tasks:delete', 'stream:control'] })
   })
 
   it('用户允许后签发受限 token，绝不返回 RPC 密钥', async () => {

@@ -10,7 +10,7 @@ const h = vi.hoisted(() => ({
 vi.mock('electron', () => ({ app: { getPath: (name: string) => (name === 'userData' ? h.userData : process.cwd()) } }))
 vi.mock('electron-log', () => ({ default: { debug: vi.fn(), info: vi.fn(), warn: h.warn, error: vi.fn() } }))
 
-const { AUDIT_TOTAL_MAX_BYTES, loadAuditLog, recordAudit, sanitizeAuditDetail, sanitizeAuditUri } = await import('./webConsoleAudit')
+const { AUDIT_TOTAL_MAX_BYTES, flushAuditLog, loadAuditLog, recordAudit, sanitizeAuditDetail, sanitizeAuditUri, truncateUtf8 } = await import('./webConsoleAudit')
 
 type Host = {
   auditLog: { time: string; ip: string; action: string; detail: string; success: boolean }[]
@@ -97,5 +97,41 @@ describe('webConsoleAudit coverage2', () => {
     )
     expect(total).toBeLessThanOrEqual(AUDIT_TOTAL_MAX_BYTES)
     expect(host.auditLog[host.auditLog.length - 1].detail.endsWith('y'.repeat(10))).toBe(true)
+  })
+
+  it('truncateUtf8 按 UTF-8 字节截断，不拆开多字节字符', () => {
+    expect(truncateUtf8('short', 100)).toBe('short')
+    expect(truncateUtf8('abcd', 3)).toBe('abc')
+    // 「好」3 字节、😀 4 字节：上限落在字符中间时整个字符一起让出
+    expect(truncateUtf8('a好b', 2)).toBe('a')
+    expect(truncateUtf8('a好b', 4)).toBe('a好')
+    expect(truncateUtf8('a😀b', 3)).toBe('a')
+    expect(truncateUtf8('a😀b', 5)).toBe('a😀')
+    expect(truncateUtf8('好'.repeat(10), 7)).toBe('好好')
+  })
+
+  it('sanitizeAuditDetail 对 1 MB 级输入也能及时返回，结果仍受字节上限约束', () => {
+    // 旧实现的截断从末尾逐字符回退、每步重算整段字节数：这个规模（约 1 MB 的 CJK 文本，
+    // 恰是请求体上限内能出现的最大明细）要算好几秒，测试会先超时
+    const result = sanitizeAuditDetail('好'.repeat(350_000))
+    expect(Buffer.byteLength(result, 'utf8')).toBe(2046)
+    expect(result).toBe('好'.repeat(682))
+    expect(sanitizeAuditDetail('a好'.repeat(100_000))).toBe('a好'.repeat(512))
+    // 4 字节 emoji 以代理对存储：裁剪不能留下半个代理对
+    expect(sanitizeAuditDetail('😀'.repeat(60_000))).toBe('😀'.repeat(512))
+  })
+
+  it('flushAuditLog 在审计尚未载入时不写盘，不用空数组覆盖磁盘上的历史', () => {
+    const file = path.join(tmpDir, 'web-console-audit.json')
+    const history = [{ time: '2026-01-01 00:00:00', ip: '1.2.3.4', action: 'add', detail: 'old', success: true }]
+    fs.writeFileSync(file, JSON.stringify(history))
+    const host = makeHost({ auditLoaded: false })
+    flushAuditLog(host)
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual(history)
+    // 载入之后的落盘照常工作，磁盘历史一条不少
+    loadAuditLog(host)
+    host.auditLog.push({ time: '2026-01-02 00:00:00', ip: '127.0.0.1', action: 'add', detail: 'new', success: true })
+    flushAuditLog(host)
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toHaveLength(2)
   })
 })

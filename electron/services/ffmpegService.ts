@@ -196,6 +196,22 @@ export function installFfmpeg(onProgress?: (progress: FfmpegInstallProgress) => 
   return installInFlight
 }
 
+/**
+ * 目录级移动：staging 与安装目标都在 userData 下，rename 通常就是原子的。
+ * 万一仍报 EXDEV（userData 自身跨文件系统，比如目录挂载点 / 网络盘），退回「复制 + 删除」，
+ * 保证安装不因为文件系统布局而失败；其它错误（权限、占用）原样抛出，交给回滚处理。
+ */
+function moveDirectory(from: string, to: string): void {
+  try {
+    fs.renameSync(from, to)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error
+    logger.warn('跨文件系统移动目录，退回复制:', from, '->', to)
+    fs.cpSync(from, to, { recursive: true })
+    fs.rmSync(from, { recursive: true, force: true })
+  }
+}
+
 async function performInstall(
   onProgress?: (progress: FfmpegInstallProgress) => void
 ): Promise<FfmpegInstallResult> {
@@ -210,6 +226,8 @@ async function performInstall(
   const tempRoot = path.join(app.getPath('temp'), `aria2-ffmpeg-${Date.now()}`)
   const archivePath = path.join(tempRoot, asset.fileName)
   const extractDir = path.join(tempRoot, 'extract')
+  // staging 与安装目标（userData/ffmpeg）同在 userData 下，见 moveDirectory
+  const staging = path.join(app.getPath('userData'), `ffmpeg.staging-${Date.now()}`)
 
   try {
     fs.mkdirSync(extractDir, { recursive: true })
@@ -240,12 +258,13 @@ async function performInstall(
       return { success: false, error: ffmpegError('ffmpeg.binaryMissing') }
     }
     const binDir = path.dirname(ffmpegPath)
-    const staging = path.join(tempRoot, 'bin')
+    // 归档内的 bin 目录先复制到 userData 下的 staging：它与安装目标在同一文件系统，
+    // 随后的移动才能原子完成（系统临时目录可能是 tmpfs，从那里 rename 过来必然 EXDEV）
     fs.cpSync(binDir, staging, { recursive: true })
 
-    // 先把当前可用的旧安装挪到备份位（而非直接删除）：rename 到新位置失败
-    // （%TEMP% 与 userData 跨盘的 EXDEV、文件被占用等）或新装自检失败时，
-    // 把备份挪回来——旧版继续可用，不会出现"旧的删了、新的没装上"的两头空。
+    // 先把当前可用的旧安装挪到备份位（而非直接删除）：挪到新位置失败
+    // （文件被占用等）或新装自检失败时，把备份挪回来——旧版继续可用，
+    // 不会出现"旧的删了、新的没装上"的两头空。
     const target = ffmpegDir()
     const backup = target + '.backup'
     let hadBackup = false
@@ -256,7 +275,7 @@ async function performInstall(
     }
     try {
       fs.mkdirSync(path.dirname(target), { recursive: true })
-      fs.renameSync(staging, target)
+      moveDirectory(staging, target)
       if (process.platform !== 'win32') {
         fs.chmodSync(path.join(target, executableName()), 0o755)
         // ffprobe 也常被 yt-dlp 调用，缺失时一并修正权限
@@ -267,14 +286,22 @@ async function performInstall(
       // 真正执行一次，确认不是"解压成功但跑不起来"
       const version = await runFfmpegVersion(path.join(target, executableName()))
       logger.info(`ffmpeg 安装完成: ${version}`)
-      // 安装成功后备份才允许删除
-      if (hadBackup) fs.rmSync(backup, { recursive: true, force: true })
+      // 安装成功后备份才允许删除；删不掉（Windows 上旧版 ffmpeg.exe 仍被进程占用，EBUSY/EPERM）
+      // 只记日志并保留备份：新版本已经装好并自检通过，不能因为清理失败而回滚。
+      // 留下的备份会在下次安装前再清一次
+      if (hadBackup) {
+        try {
+          fs.rmSync(backup, { recursive: true, force: true })
+        } catch (backupError) {
+          logger.warn('ffmpeg 旧版本备份删除失败，暂时保留:', backupError)
+        }
+      }
       return { success: true, version }
     } catch (installError) {
       // 回滚：新装有问题时恢复旧版（若此前没有旧版则清理半成品）
       try {
         if (fs.existsSync(target)) fs.rmSync(target, { recursive: true, force: true })
-        if (hadBackup) fs.renameSync(backup, target)
+        if (hadBackup) moveDirectory(backup, target)
       } catch (rollbackError) {
         logger.warn('ffmpeg 回滚失败:', rollbackError)
       }
@@ -286,6 +313,8 @@ async function performInstall(
     return { success: false, error: error instanceof Error ? error.message : String(error) }
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true })
+    // 兜底：复制回退中途失败时别把 staging 留在 userData 里（rename 成功后这里本来就不存在）
+    fs.rmSync(staging, { recursive: true, force: true })
   }
 }
 

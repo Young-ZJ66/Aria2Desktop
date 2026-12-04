@@ -48,6 +48,29 @@ export function registerAppHandlers(ctx: IpcHandlerContext): void {
     connection: ctx.getExtensionConnection() ?? { version: null, lastSeenAt: null }
   }), { getMainWindow: ctx.getMainWindow })
 
+  // 已配对扩展列表 / 撤销：设置页「浏览器扩展」卡片。扩展接口服务同样在本控制器之后构造，
+  // 取值器由 main 注入（见 IpcController.attachExtensionApiServerProvider）。
+  // 列表读取失败不能静默返回空数组：用户会以为没有已配对扩展、也就无从撤销——返回失败对象让渲染层提示。
+  ctx.handle('extension-list-paired', async () => {
+    const server = ctx.getExtensionApiServer()
+    if (!server) return []
+    try {
+      return server.listPairedExtensions()
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  }, { getMainWindow: ctx.getMainWindow })
+
+  // 撤销某扩展的全部配对凭据，返回撤销条数（0 = 该扩展已没有配对记录 / 参数非法 / 撤销失败）
+  ctx.handle<[unknown], Promise<number>>('extension-revoke', async (_event, extensionId: unknown): Promise<number> => {
+    if (typeof extensionId !== 'string' || !extensionId.trim()) return 0
+    try {
+      return ctx.getExtensionApiServer()?.revokeExtension(extensionId) ?? 0
+    } catch {
+      return 0
+    }
+  }, { getMainWindow: ctx.getMainWindow, failureValue: 0 })
+
   // Headless Web 控制台状态（设置页展示地址/令牌/审计记录）
   ctx.handle('web-console-status', () => webConsoleServer.getStatus(), {
     getMainWindow: ctx.getMainWindow,

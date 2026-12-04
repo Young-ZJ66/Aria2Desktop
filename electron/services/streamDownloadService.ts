@@ -54,6 +54,19 @@ const activeDownloads = new Map<string, ActiveDownload>()
 /** 已通过并发检查、但还没登记进 activeDownloads 的启动中名额 */
 let pendingStreamStarts = 0
 
+/** 流媒体临时目录的固定前缀（mkdtempSync 在其后追加随机串），清扫残留时靠它识别 */
+const STREAM_TEMP_DIR_PREFIX = 'aria2desktop-stream-'
+/** 临时目录里的归属文件：记下创建进程 pid 与本任务的标记文件名，供下次启动时的残留清扫判断（见 sweepStaleStreamTempFiles） */
+const STREAM_TEMP_OWNER_FILE = '.aria2desktop-owner.json'
+/** yt-dlp 的路径 / 标题标记文件：`ytdlp-(final|title)-<任务 id>.txt` */
+const STREAM_MARKER_FILE_PATTERN = /^ytdlp-(final|title)-sd-[0-9a-z]+-[0-9a-z]+\.txt$/
+/** 没有归属信息的临时目录至少存在这么久才当作残留：给「刚建好、归属文件还没写进去」留出窗口 */
+const STALE_STREAM_TEMP_GRACE_MS = 60 * 60 * 1000
+/** 旧版本留下的标记文件查不到归属，只能按时间判断；放宽一些，避免误删别的实例正在用的文件 */
+const STALE_STREAM_MARKER_GRACE_MS = 24 * 60 * 60 * 1000
+/** 残留清扫每个进程只自动做一次（第一次启动流媒体下载前） */
+let staleStreamTempSweepDone = false
+
 /**
  * 同时运行的 yt-dlp 进程上限。
  *
@@ -181,6 +194,169 @@ function cleanupStreamFiles(record: ActiveDownload): void {
   fs.rmSync(record.titleFile, { force: true })
   if (record.tempDir) {
     fs.rmSync(record.tempDir, { recursive: true, force: true })
+  }
+}
+
+interface StreamTempOwner {
+  pid: number
+  createdAt: number
+  /** 本任务的标记文件名（都在临时目录根下）；任务正常结束时随目录一起删掉 */
+  markers: string[]
+}
+
+/** 在临时目录里写归属文件；写不进去只记日志（清扫会退回按时间判断，不影响下载本身） */
+function writeStreamTempOwner(tempDir: string, markers: string[]): void {
+  const owner: StreamTempOwner = {
+    pid: process.pid,
+    createdAt: Date.now(),
+    markers: markers.map((marker) => path.basename(marker))
+  }
+  try {
+    fs.writeFileSync(path.join(tempDir, STREAM_TEMP_OWNER_FILE), JSON.stringify(owner), 'utf8')
+  } catch (error) {
+    logger.warn('写入流媒体临时目录归属信息失败:', error)
+  }
+}
+
+/** 读归属文件；不存在、损坏或没有合法 pid 都视为「没有归属信息」 */
+function readStreamTempOwner(tempDir: string): StreamTempOwner | null {
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(path.join(tempDir, STREAM_TEMP_OWNER_FILE), 'utf8'))
+    if (!parsed || typeof parsed !== 'object') return null
+    const owner = parsed as Partial<StreamTempOwner>
+    const pid = owner.pid
+    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return null
+    return {
+      pid,
+      createdAt: typeof owner.createdAt === 'number' ? owner.createdAt : 0,
+      markers: Array.isArray(owner.markers)
+        ? owner.markers.filter((marker): marker is string => typeof marker === 'string' && STREAM_MARKER_FILE_PATTERN.test(marker))
+        : []
+    }
+  } catch {
+    return null
+  }
+}
+
+/** 进程是否还活着（signal 0 只探测不发信号）；无权限探测也说明进程存在 */
+function isProcessRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+function entryAgeMs(target: string, now: number): number {
+  try {
+    return now - fs.statSync(target).mtimeMs
+  } catch {
+    return 0
+  }
+}
+
+export interface StreamTempSweepOptions {
+  /** 「现在」的时间戳（毫秒），单测覆盖 */
+  now?: number
+  /** 进程存活判断，单测覆盖；默认用 process.kill(pid, 0) 探测 */
+  isProcessAlive?: (pid: number) => boolean
+  /** 临时目录根，单测覆盖；默认 app.getPath('temp') */
+  tempRoot?: string
+}
+
+export interface StreamTempSweepResult {
+  removedDirs: number
+  removedFiles: number
+}
+
+/**
+ * 清扫上次异常退出留下的流媒体临时目录（`aria2desktop-stream-*`，里面可能是几百 MB 的分片）
+ * 与标记文件（`ytdlp-final-*.txt` / `ytdlp-title-*.txt`）。进程退出/崩溃时来不及删，它们会一直留在系统临时目录里。
+ *
+ * 判定规则：
+ * - 本进程活动任务的目录与标记文件不碰；
+ * - 目录带归属文件：创建进程已经不在（或就是本进程、却不在活动任务里）→ 残留，连同它登记的标记文件一起删；
+ *   进程还活着（本应用的另一个实例）→ 不动；
+ * - 没有归属信息的（旧版本留下的，或刚建好还没写进去）：目录 1 小时、标记文件 24 小时后才当作残留。
+ * 只按固定名字规则识别，临时目录里别的东西一律不碰。
+ */
+export function sweepStaleStreamTempFiles(options: StreamTempSweepOptions = {}): StreamTempSweepResult {
+  const result: StreamTempSweepResult = { removedDirs: 0, removedFiles: 0 }
+  const now = options.now ?? Date.now()
+  const isProcessAlive = options.isProcessAlive ?? isProcessRunning
+  let root: string
+  let entries: fs.Dirent[]
+  try {
+    root = options.tempRoot ?? app.getPath('temp')
+    entries = fs.readdirSync(root, { withFileTypes: true })
+  } catch (error) {
+    logger.warn('清扫流媒体残留时读取临时目录失败:', error)
+    return result
+  }
+
+  const activePaths = new Set<string>()
+  for (const record of activeDownloads.values()) {
+    activePaths.add(path.resolve(record.tempDir))
+    activePaths.add(path.resolve(record.finalPathFile))
+    activePaths.add(path.resolve(record.titleFile))
+  }
+
+  const dirsToRemove: string[] = []
+  const filesToRemove = new Set<string>()
+  for (const entry of entries) {
+    const full = path.join(root, entry.name)
+    if (activePaths.has(path.resolve(full))) continue
+    if (entry.isDirectory() && entry.name.startsWith(STREAM_TEMP_DIR_PREFIX)) {
+      const owner = readStreamTempOwner(full)
+      const stale = owner
+        ? (owner.pid === process.pid || !isProcessAlive(owner.pid))
+        : entryAgeMs(full, now) >= STALE_STREAM_TEMP_GRACE_MS
+      if (!stale) continue
+      dirsToRemove.push(full)
+      for (const marker of owner ? owner.markers : []) {
+        const markerPath = path.join(root, marker)
+        if (!activePaths.has(path.resolve(markerPath))) filesToRemove.add(markerPath)
+      }
+    } else if (
+      entry.isFile()
+      && STREAM_MARKER_FILE_PATTERN.test(entry.name)
+      && entryAgeMs(full, now) >= STALE_STREAM_MARKER_GRACE_MS
+    ) {
+      filesToRemove.add(full)
+    }
+  }
+
+  for (const dir of dirsToRemove) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true })
+      result.removedDirs += 1
+    } catch (error) {
+      logger.warn('清理残留的流媒体临时目录失败:', dir, error)
+    }
+  }
+  for (const file of filesToRemove) {
+    try {
+      fs.rmSync(file, { force: true })
+      result.removedFiles += 1
+    } catch (error) {
+      logger.warn('清理残留的流媒体标记文件失败:', file, error)
+    }
+  }
+  if (result.removedDirs > 0 || result.removedFiles > 0) {
+    logger.info('清理上次异常退出留下的流媒体残留：目录 ' + result.removedDirs + ' 个，标记文件 ' + result.removedFiles + ' 个')
+  }
+  return result
+}
+
+/** 第一次启动流媒体下载前自动清扫一次（每个进程一次）；清扫失败不影响下载 */
+function ensureStaleStreamTempSwept(): void {
+  if (staleStreamTempSweepDone) return
+  staleStreamTempSweepDone = true
+  try {
+    sweepStaleStreamTempFiles()
+  } catch (error) {
+    logger.warn('清扫流媒体残留失败:', error)
   }
 }
 
@@ -506,7 +682,9 @@ async function prepareStreamDownload(
   fs.rmSync(titleFile, { force: true })
   let tempDir: string
   try {
-    tempDir = fs.mkdtempSync(path.join(app.getPath('temp'), 'aria2desktop-stream-'))
+    tempDir = fs.mkdtempSync(path.join(app.getPath('temp'), STREAM_TEMP_DIR_PREFIX))
+    // 记下归属：异常退出后下次启动据此判断这个目录是不是残留（写失败只记日志，清扫时会退回按时间判断）
+    writeStreamTempOwner(tempDir, [finalPathFile, titleFile])
   } catch (error) {
     return {
       ok: false,
@@ -563,6 +741,8 @@ export async function startStreamDownload(
   // 产生冗余但合法的表达式；旧单格式 id（如 137）仍需要 +bestaudio/best 兜底音轨
   const merge = hasFormatId ? request.merge !== false : true
   const needsFfmpeg = merge || request.extractAudio === true || request.subtitle?.enabled === true
+  // 上次异常退出留下的临时目录 / 标记文件没有人清理：第一次启动前顺手扫一遍（每个进程一次）
+  ensureStaleStreamTempSwept()
   pendingStreamStarts += 1
   let prepared: PreparedStreamDownload
   try {

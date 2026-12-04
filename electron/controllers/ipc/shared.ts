@@ -17,6 +17,7 @@ import type { PluginManager } from '../../services/pluginManager'
 import type { PluginMarketService } from '../../services/pluginMarketService'
 import type { HistoryDatabase } from '../../services/historyDatabase'
 import type { ExtensionConnection } from '../../../src/shared/extensionVersion'
+import type { ExtensionApiServer } from '../../services/extensionApiServer'
 import type { StoreData } from '../../types/store'
 
 // 路径判定辅助统一从这里取：域模块只依赖 shared，不再各自手写边界口径（历史上正是各处手写导致漂移）
@@ -82,8 +83,12 @@ export interface IpcHandlerContext {
   getMainWindow: () => BrowserWindow | null
   /** 浏览器扩展最近连接取值器，未注入时返回 null */
   getExtensionConnection: () => ExtensionConnection | null
+  /** 扩展接口服务取值器（已配对扩展列表 / 撤销），未注入时返回 null */
+  getExtensionApiServer: () => ExtensionApiServer | null
   /** 历史数据库所有权回交 facade（关闭时机在 IpcController.shutdown） */
   setHistoryDatabase: (database: HistoryDatabase | null) => void
+  /** 历史数据库取值器（按 gid 查已保存任务的目录等），未注入时返回 null */
+  getHistoryDatabase: () => HistoryDatabase | null
   /** 注册 invoke 通道：内部就是 ipcSecurity 的 registerSecureHandler，来源校验由它保证 */
   handle: typeof registerSecureHandler
   /** 注册单向通道（渲染层 → 主进程事件） */

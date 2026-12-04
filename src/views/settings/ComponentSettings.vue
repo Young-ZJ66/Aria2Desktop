@@ -153,6 +153,28 @@
           {{ t('settings.rpc.extensionStatusRefresh') }}
         </n-button>
       </p>
+      <!-- 已配对扩展：有配对记录时列出并可撤销；撤销后该扩展需重新配对才能继续调用本地接口 -->
+      <div v-if="pairedExtensions.length > 0" class="extension-paired">
+        <span class="extension-paired-title">{{ t('settings.rpc.pairedExtensions') }}</span>
+        <ul class="extension-paired-list">
+          <li v-for="item in pairedExtensions" :key="item.extensionId" class="extension-paired-item">
+            <span class="extension-paired-name" :title="item.extensionId">{{ item.extensionName || item.extensionId }}</span>
+            <span class="extension-paired-origin" :title="item.origin">{{ item.origin }}</span>
+            <n-button
+              text
+              size="tiny"
+              type="error"
+              class="extension-paired-revoke"
+              :loading="revokingExtensionId === item.extensionId"
+              :disabled="revokingExtensionId !== ''"
+              @click="revokePaired(item)"
+            >
+              {{ t('settings.rpc.pairedRevoke') }}
+            </n-button>
+          </li>
+        </ul>
+        <span class="extension-paired-hint">{{ t('settings.rpc.pairedRevokeHint') }}</span>
+      </div>
     </n-card>
 
     <!-- MCP：让 AI 助手（Claude Desktop / Cursor 等）直接驱动下载 -->
@@ -221,6 +243,8 @@ import TipLabel from '@/components/settings/TipLabel.vue'
 import { useComponentStore, type ComponentStatus } from '@/stores/componentStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { withMinimumDuration } from '@/composables/useMinimumLoading'
+import { useExtensionTokens } from '@/composables/useExtensionTokens'
+import type { PairedExtension } from '@/types/electron'
 import { EXTENSION_STORE_URL, isExtensionStoreAvailable } from '@/shared/extensionStore'
 import {
   MIN_SUPPORTED_EXTENSION_VERSION,
@@ -308,6 +332,7 @@ onMounted(() => {
   void componentStore.checkYtdlp()
   void componentStore.checkFfmpeg()
   void refreshExtensionStatus()
+  void refreshPairedExtensions()
 })
 
 /** 扩展最近一次连接：主进程在每次已鉴权的扩展调用后更新，这里只是取快照 */
@@ -350,6 +375,38 @@ async function refreshExtensionStatus() {
     // 取不到就保留上一次显示：这只是辅助信息，不值得弹错误打断用户
   } finally {
     extensionStatusLoading.value = false
+  }
+}
+
+// ---------- 已配对扩展（撤销访问）----------
+// 配对令牌此前只能由扩展自己解除配对，应用里没有任何入口：发现扩展不该再有权限时无处撤销
+const {
+  paired: pairedExtensions,
+  load: loadPairedExtensions,
+  revoke: revokeExtensionToken
+} = useExtensionTokens()
+/** 正在撤销的扩展 ID：同一时刻只允许一个撤销在途（按钮显示 loading，其余按钮置灰） */
+const revokingExtensionId = ref('')
+
+async function refreshPairedExtensions(): Promise<void> {
+  // 防御：旧版 preload 没有该方法（升级后未重启时会走到这里）
+  if (typeof window.electronAPI?.listPairedExtensions !== 'function') return
+  // 读不到要提示：这个列表是撤销的唯一入口，静默失败会让用户以为没有已配对扩展
+  if (!(await loadPairedExtensions())) message.error(t('settings.rpc.pairedListFailed'))
+}
+
+async function revokePaired(item: PairedExtension): Promise<void> {
+  const name = item.extensionName || item.extensionId
+  revokingExtensionId.value = item.extensionId
+  try {
+    // 撤销失败同样要提示：没撤成的扩展仍带着令牌继续可用
+    if (await revokeExtensionToken(item.extensionId)) {
+      message.success(t('settings.rpc.pairedRevokeDone', { name }))
+    } else {
+      message.error(t('settings.rpc.pairedRevokeFailed', { name }))
+    }
+  } finally {
+    revokingExtensionId.value = ''
   }
 }
 
@@ -573,6 +630,52 @@ async function openExtensionStore() {
 
 .extension-status-refresh :deep(.n-button__content) {
   line-height: var(--ds-space-20);
+}
+
+/* 已配对扩展列表：只在有配对记录时出现；撤销是破坏性操作，做成错误色文字按钮，不抢卡片主体 */
+.extension-paired {
+  margin: var(--ds-space-12) 0 0;
+  padding-top: var(--ds-space-12);
+  font-size: var(--ds-text-body-size);
+  line-height: 1.6;
+  color: var(--ds-text-muted);
+}
+
+.extension-paired-title {
+  display: block;
+  margin-bottom: var(--ds-space-4);
+}
+
+.extension-paired-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.extension-paired-item {
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-8);
+  min-width: 0;
+}
+
+.extension-paired-name {
+  flex-shrink: 0;
+  color: var(--ds-text-base);
+}
+
+.extension-paired-origin {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.extension-paired-hint {
+  display: block;
+  margin-top: var(--ds-space-4);
+  font-size: var(--ds-text-small-size);
 }
 
 /* MCP 配置：示例 / 当前配置切换 */

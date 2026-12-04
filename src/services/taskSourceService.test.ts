@@ -167,6 +167,54 @@ describe('损坏缓存的容错', () => {
     await taskSourceService.ensureLoaded()
     expect(getStoreValue).toHaveBeenCalledTimes(1)
   })
+
+  it('后端是空对象时不丢本地缓存的记录，并把并集回写后端', async () => {
+    vi.useFakeTimers()
+    // 先在"没有主进程存储"的环境里留下本地缓存
+    const localOnly = await loadService()
+    localOnly.taskSourceService.record('local-1', { kind: 'uri', uris: ['https://a'] })
+    await vi.advanceTimersByTimeAsync(300)
+    expect(JSON.parse(storage.get('taskSources')!)).toHaveProperty('local-1')
+    // 之后有了后端存储，但它还是空的：此前整体替换会把 local-1 清掉
+    const setStoreValue = vi.fn(async () => {})
+    api.getStoreValue = vi.fn(async () => ({}))
+    api.setStoreValue = setStoreValue
+    installWindow()
+    const { taskSourceService } = await loadService()
+    await taskSourceService.ensureLoaded()
+    expect(taskSourceService.get('local-1')?.source).toEqual({ kind: 'uri', uris: ['https://a'] })
+    await vi.advanceTimersByTimeAsync(300)
+    const [, value] = setStoreValue.mock.calls[0] as unknown as [string, Record<string, unknown>]
+    expect(Object.keys(value)).toEqual(['local-1'])
+  })
+
+  it('后端已有的记录以它为准，同 gid 不被本地缓存覆盖', async () => {
+    storage.set('taskSources', JSON.stringify({
+      'gid-1': { source: { kind: 'uri', uris: ['https://old'] }, createdAt: 1 }
+    }))
+    api.getStoreValue = vi.fn(async () => ({
+      'gid-1': { source: { kind: 'uri', uris: ['https://new'] }, createdAt: 2 }
+    }))
+    installWindow()
+    const { taskSourceService } = await loadService()
+    await taskSourceService.ensureLoaded()
+    expect(taskSourceService.get('gid-1')?.source).toEqual({ kind: 'uri', uris: ['https://new'] })
+  })
+
+  it('flush 取消合批定时器并立即写回；没有待写内容时不写', async () => {
+    vi.useFakeTimers()
+    const setStoreValue = vi.fn(async () => {})
+    api.setStoreValue = setStoreValue
+    installWindow()
+    const { taskSourceService } = await loadService()
+    await taskSourceService.flush()
+    expect(setStoreValue).not.toHaveBeenCalled()
+    taskSourceService.record('gid-1', { kind: 'uri', uris: ['https://a'] })
+    await taskSourceService.flush()
+    expect(setStoreValue).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(300)
+    expect(setStoreValue).toHaveBeenCalledTimes(1)
+  })
 })
 describe('恢复与未命中', () => {
   it('localStorage 里是合法对象时启动即恢复记录', async () => {

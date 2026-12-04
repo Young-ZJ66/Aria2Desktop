@@ -109,6 +109,8 @@ const APP_API_PORT = 6801
 const APP_API_BASE = 'http://localhost:' + APP_API_PORT
 /** 建任务请求超时：App 侧可能要做一次文件名探测（只取响应头）+ 一次本机 RPC，留足余量 */
 const APP_ADD_TIMEOUT_MS = 20000
+/** fetch 失败后探测 App 端口是否可达的超时：只为区分"请求没送达"和"送达后连接断了" */
+const APP_PROBE_TIMEOUT_MS = 1500
 
 /**
  * App 本地接口使用的凭据：优先配对 token，其次用户手填的 RPC 密钥（旧配置兼容）。
@@ -200,10 +202,12 @@ function applyHeadersToOptions(options, headers) {
  * 让 App 直接建任务：解析目录、重名改名、选项套用（连接数/分片/是否自动开始）全部在 App 侧完成。
  * 这样扩展建的任务与 App 内新建的任务**行为一致**，扩展也不必再自己维护一份分类规则。
  *
- * @returns null 表示接口不可用（App 未运行 / 未授权 / 版本较旧）→ 调用方回落直连 aria2；
- *          返回 {success:false} 表示失败且**不应回落**（见下方超时说明）。
+ * @param requestId 批量发送的幂等键：超时重发 / 续传时 App 侧据此去重（见 add.ts buildAdd）
+ * @returns null 表示接口不可用（App 未运行 / 未授权 / 版本较旧，请求一定没被处理）→ 调用方回落直连 aria2；
+ *          返回 {success:false} 表示失败且**不应回落**（超时 / 回包无法解析 / 连接中途断开：
+ *          请求可能已被 App 处理，回落会重复建任务）。unknownOutcome=true 的失败由调用方记住 requestId。
  */
-async function addViaApp(url, config, fileNameHint = '', headers = []) {
+async function addViaApp(url, config, fileNameHint = '', headers = [], requestId = '') {
   const credential = getAppCredential(config)
   if (!credential) return null
   const controller = new AbortController()
@@ -211,6 +215,7 @@ async function addViaApp(url, config, fileNameHint = '', headers = []) {
   try {
     const body = fileNameHint ? { url, fileName: fileNameHint } : { url }
     if (headers.length > 0) body.headers = headers
+    if (requestId) body.requestId = requestId
     const response = await fetch(`${APP_API_BASE}/api/add`, {
       method: 'POST',
       headers: {
@@ -223,8 +228,9 @@ async function addViaApp(url, config, fileNameHint = '', headers = []) {
     // 鉴权失败 / 路由不存在（App 版本较旧）→ 视为接口不可用，走直连
     if (response.status === 401 || response.status === 404 || response.status === 405) return null
 
+    // 回包被截断 / 无法解析：请求已经送达，任务很可能已建好——绝不能回落直连（会重复建任务）
     const data = await response.json().catch(() => null)
-    if (!data) return null
+    if (!data) return { success: false, error: i18n('errUnknown'), unknownOutcome: true }
     if (!data.ok) return { success: false, error: apiErrorMessage(data) }
 
     return {
@@ -237,12 +243,31 @@ async function addViaApp(url, config, fileNameHint = '', headers = []) {
     }
   } catch (error) {
     // 超时**绝不能**回落：App 可能已经建好任务（只是回包慢），再走直连会重复建一个。
-    // 只有"连接失败"类错误（App 没运行）才是真正该回落的场景，它不会走到这里——
-    // 那种情况下 fetch 立即抛 TypeError 且请求未送达。为稳妥起见，用 abort 与否区分：
     if (error instanceof DOMException && error.name === 'AbortError') {
-      return { success: false, error: i18n('errTimeout') }
+      return { success: false, error: i18n('errTimeout'), unknownOutcome: true }
     }
+    // 其它 fetch 失败（TypeError）分两种：App 没运行 → 连接被拒、请求根本没送达，可以回落；
+    // 连接中途断开 → 请求已被 App 收到并处理，回落会重复建任务。两者报错一样，靠探测端口区分。
+    const reachable = await isAppReachable()
+    if (reachable) return { success: false, error: i18n('errUnknown'), unknownOutcome: true }
     return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * 探测 App 扩展接口端口是否在监听：任何 HTTP 应答（包括 401/404）都算可达，连接失败才算不可达。
+ * fetch 失败时用它区分"请求根本没送达（App 没运行）"和"连接中途断开（请求可能已被处理）"。
+ */
+async function isAppReachable() {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), APP_PROBE_TIMEOUT_MS)
+  try {
+    await fetch(APP_API_BASE + '/api/status', { method: 'GET', cache: 'no-store', signal: controller.signal })
+    return true
+  } catch {
+    return false
   } finally {
     clearTimeout(timer)
   }
@@ -394,8 +419,10 @@ async function startPairing() {
         host: 'localhost',
         port: Number.isInteger(data.port) && data.port > 0 ? data.port : config.port
       })
-      result = { ok: true }
-      showNotification('pairingDoneTitle', i18n('pairingDoneDesc'))
+      // App 的确认框允许用户额外授予删除权限（tasks:delete）：把本次配对的实际能力告知用户
+      const canDelete = Array.isArray(data.scopes) && data.scopes.includes('tasks:delete')
+      result = { ok: true, canDelete }
+      showNotification('pairingDoneTitle', i18n(canDelete ? 'pairingDoneDescDelete' : 'pairingDoneDesc'))
     } else if (data?.code === 'extension_not_allowed') {
       // 中1：App 侧配置了扩展 ID 白名单且本扩展不在其中
       result = { ok: false, error: i18n('pairingNotAllowed') }
@@ -922,7 +949,7 @@ async function getSnifferData() {
 }
 
 // Send download to Aria2
-async function sendToAria2(url, options = {}, fileNameHint = '', pageUrl = '', extraHeaders = []) {
+async function sendToAria2(url, options = {}, fileNameHint = '', pageUrl = '', extraHeaders = [], requestId = '') {
   const config = await getConfig()
   if (!config.enabled) return { success: false, error: i18n('errDisabled') }
 
@@ -949,7 +976,13 @@ async function sendToAria2(url, options = {}, fileNameHint = '', pageUrl = '', e
     // 1) 优先让 App 建任务：用户自定义分类规则生效、重名统一处理，
     //    且套用与 App 内新建一致的 aria2 选项（连接数/分片/是否自动开始）
     if (!callerSpecifiedDir) {
-      const viaApp = await addViaApp(url, config, plainHint, headers)
+      // 没带 requestId（右键菜单 / 下载接管 / 嗅探的单条发送）：上次结果未知的链接复用原
+      // requestId，否则新生成——这样单条发送超时 / 回包异常后用户再点一次，同样由 App 侧去重
+      if (!requestId) requestId = (await takeUnknownRequestId(url)) || randomRequestId()
+      const viaApp = await addViaApp(url, config, plainHint, headers, requestId)
+      // 结果未知（超时 / 回包无法解析 / 连接中途断开）：App 可能已建好任务，记住 requestId 供重发去重。
+      // 批量路径也经过这里；runBatch 只需另外处理"整条发送被外层超时打断"的情况
+      if (viaApp && viaApp.unknownOutcome) await markUnknownOutcome(url, requestId)
       if (viaApp) return viaApp
     }
 
@@ -1174,25 +1207,89 @@ function showNotification(titleKey, message, isError = false) {
 // 实测最坏情况下要几分钟，期间弹窗只能显示"发送中"，用户既看不到进度也关不掉。
 // 现在改为小并发 + 逐条回报 + 队列持久化：
 // - 并发 4：App 侧每条都要打一次 aria2 RPC 与磁盘探测，再高会把本机引擎压出超时；
-// - 单条 5s 超时：慢链接不再拖住整批，超时项单独标记，用户可重试；
+// - 单条超时 = APP_ADD_TIMEOUT_MS + 1 s：必须盖过 App 侧最坏耗时（文件名探测 6 s + aria2 RPC 5 s）
+//   和 addViaApp 自己的 20 s 超时。旧的 5 s 比 App 侧最坏耗时还短：慢站点下任务其实已建好，
+//   却被标成失败，用户重点一次就重复建任务；
+// - 每项带 requestId：超时重发 / SW 续传时 App 侧按它去重（见 add.ts buildAdd），
+//   结果未知的链接记住 requestId，重发时复用；
 // - 进度写 storage.session 并广播给弹窗：弹窗关掉再打开仍能看到真实进度；
 // - SW 被回收后按 storage.session 里的队列续传（未完成项继续跑）。
 const BATCH_CONCURRENCY = 4
-const BATCH_ITEM_TIMEOUT_MS = 5000
+const BATCH_ITEM_TIMEOUT_MS = APP_ADD_TIMEOUT_MS + 1000
 const BATCH_QUEUE_KEY = 'batchQueue'
 const BATCH_MAX_ITEMS = 200
+// "结果未知"的链接 → 上次用的 requestId（重发时复用）；有效期与 App 侧幂等缓存一致（10 分钟）
+const BATCH_UNKNOWN_KEY = 'batchUnknownOutcome'
+const BATCH_UNKNOWN_TTL_MS = 10 * 60 * 1000
 let batchRunning = false
 let batchCounter = 0
 /** 正在跑的批次（并发触发时新链接并入它，而不是静默丢弃或并行抢本机引擎） */
 let activeBatch = null
 
-/** 给单条发送加超时：超时即判失败（结果未知，提示用户到列表确认），不阻塞整批 */
+/** 给单条发送加超时：超时即判失败（结果未知，记住 requestId 供重发去重），不阻塞整批 */
 function withTimeout(promise, ms) {
   let timer
   const timeout = new Promise((_resolve, reject) => {
     timer = setTimeout(() => reject(new Error(i18n('errTimeout'))), ms)
   })
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+}
+
+/** 批量项的幂等键：16 位十六进制（满足 App 侧 /^[A-Za-z0-9_-]{8,64}$/），SW 里用 Web Crypto 生成 */
+function randomRequestId() {
+  const bytes = new Uint8Array(8)
+  // SW / 事件页全局都有 Web Crypto；写成 globalThis.crypto 以免被静态检查当成未定义变量
+  globalThis.crypto.getRandomValues(bytes)
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
+/** storage.session 里"结果未知"的链接表 { url: { requestId, at } }；null = 尚未读出 */
+let unknownOutcome = null
+
+async function loadUnknownOutcome() {
+  if (unknownOutcome) return unknownOutcome
+  unknownOutcome = {}
+  if (!chrome.storage?.session) return unknownOutcome
+  try {
+    const stored = await chrome.storage.session.get(BATCH_UNKNOWN_KEY)
+    const saved = stored?.[BATCH_UNKNOWN_KEY]
+    if (saved && typeof saved === 'object') unknownOutcome = saved
+  } catch { /* 读不到就当空表：最坏情况是重发不去重，与旧行为一致 */ }
+  return unknownOutcome
+}
+
+function saveUnknownOutcome(map) {
+  if (!chrome.storage?.session) return
+  try {
+    const writing = chrome.storage.session.set({ [BATCH_UNKNOWN_KEY]: map })
+    if (writing && typeof writing.catch === 'function') writing.catch(() => {})
+  } catch { /* 存储不可用时仅保留内存 */ }
+}
+
+function pruneUnknownOutcome(map, now = Date.now()) {
+  for (const url of Object.keys(map)) {
+    const entry = map[url]
+    if (!entry || typeof entry.requestId !== 'string' || now - entry.at > BATCH_UNKNOWN_TTL_MS) delete map[url]
+  }
+}
+
+/** 取某条链接上次结果未知时的 requestId 并清掉记录（重发时复用它，App 侧据此去重） */
+async function takeUnknownRequestId(url) {
+  const map = await loadUnknownOutcome()
+  pruneUnknownOutcome(map)
+  const entry = map[url]
+  if (!entry) return ''
+  delete map[url]
+  saveUnknownOutcome(map)
+  return entry.requestId
+}
+
+/** 某条链接发送结果未知（超时 / 回包无法解析）：记住它的 requestId，重发时复用 */
+async function markUnknownOutcome(url, requestId) {
+  if (!requestId || !url) return
+  const map = await loadUnknownOutcome()
+  map[url] = { requestId, at: Date.now() }
+  saveUnknownOutcome(map)
 }
 
 let batchPersistWarned = false
@@ -1264,18 +1361,23 @@ async function runBatch(state) {
       const item = state.items[cursor++]
       if (!item || item.status !== 'pending') continue
       item.status = 'sending'
+      if (!item.requestId) item.requestId = randomRequestId()
       try {
-        const result = await withTimeout(sendToAria2(item.url, {}, '', state.pageUrl), BATCH_ITEM_TIMEOUT_MS)
+        const result = await withTimeout(
+          sendToAria2(item.url, {}, '', state.pageUrl, [], item.requestId), BATCH_ITEM_TIMEOUT_MS)
         if (result && result.success) {
           item.status = 'done'
           delete item.error
         } else {
           item.status = 'failed'
           item.error = (result && result.error) || i18n('errUnknown')
+          // 结果未知时 sendToAria2 已记住 requestId（重发同一链接时复用，App 侧据此去重）
         }
       } catch (error) {
         item.status = 'failed'
         item.error = error instanceof Error ? error.message : String(error)
+        // withTimeout 超时：请求并未中止，App 侧可能仍在建任务——同样按结果未知处理
+        await markUnknownOutcome(item.url, item.requestId)
       }
       persistBatchState(state)
       broadcastBatchProgress(summarizeBatch(state))
@@ -1307,7 +1409,9 @@ async function sendGrabbedLinks(links, pageUrl = '') {
     const url = typeof item === 'string' ? item : item?.url
     if (!url || seen.has(url)) continue
     seen.add(url)
-    items.push({ url, status: 'pending' })
+    // 上次结果未知的链接复用原 requestId（App 侧 10 分钟内去重），否则新生成
+    const requestId = (await takeUnknownRequestId(url)) || randomRequestId()
+    items.push({ url, status: 'pending', requestId })
     if (items.length >= BATCH_MAX_ITEMS) break
   }
   if (items.length === 0) return { id: '', total: 0, sent: 0, failed: 0, errors: [] }
@@ -1334,7 +1438,8 @@ async function getBatchState() {
  * SW 冷启动时续传未完成的批次（D-08 可续传）。
  *
  * 注意 'sending' 项：SW 被回收时正在发送的那几条结果未知，一律退回 pending 重发。
- * 代价是极端情况下可能重复建任务（用户会在列表里看到两条），
+ * 重发带着原来的 requestId，App 侧在 10 分钟幂等窗口内会直接返回已建好的任务，不再重复建；
+ * 超出窗口的极端情况仍可能重复（用户会在列表里看到两条），
  * 但比"整批静默丢失、用户以为发出去了"要好——且 App 侧重名改名会保住文件。
  */
 async function resumePendingBatch() {
@@ -1346,6 +1451,8 @@ async function resumePendingBatch() {
     let pending = 0
     for (const item of state.items) {
       if (item.status === 'sending') { item.status = 'pending' }
+      // 旧版本队列里的项没有 requestId：补一个，续传重发才能被 App 侧去重
+      if (item.status === 'pending' && !item.requestId) item.requestId = randomRequestId()
       if (item.status === 'pending') pending++
     }
     if (pending === 0) return

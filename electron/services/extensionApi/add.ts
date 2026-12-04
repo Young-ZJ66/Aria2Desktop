@@ -34,6 +34,42 @@ import {
 } from '../../../src/shared/fileCategories'
 import { ADD_RPC_TIMEOUT_MS } from './timeouts'
 
+/** buildAdd 的返回：HTTP 状态码 + 响应体 */
+interface AddResult {
+  status: number
+  payload: Record<string, unknown>
+}
+
+/**
+ * 幂等缓存有效期：覆盖"扩展批量发送超时 → 用户重发 / SW 续传"的典型间隔。
+ * 与扩展侧 background.js 的 BATCH_UNKNOWN_TTL_MS 保持一致。
+ */
+const ADD_IDEMPOTENCY_TTL_MS = 10 * 60 * 1000
+/** 缓存上限：超出后淘汰最旧项，避免被刷 requestId 撑大内存 */
+const ADD_IDEMPOTENCY_MAX = 1000
+/** requestId → 已建成的任务结果（只缓存成功结果） */
+const addIdempotencyCache = new Map<string, { at: number; result: AddResult }>()
+/** 进行中的请求：并发的重复 requestId 共享同一次建任务 */
+const addInFlight = new Map<string, Promise<AddResult>>()
+
+/** 只接受扩展生成的 8–64 位 [A-Za-z0-9_-]：其它一律当作没带 requestId（不去重，也不把任意字符串当缓存键） */
+function normalizeRequestId(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  return /^[A-Za-z0-9_-]{8,64}$/.test(trimmed) ? trimmed : ''
+}
+
+function pruneAddIdempotency(now = Date.now()): void {
+  for (const [key, entry] of addIdempotencyCache) {
+    if (now - entry.at > ADD_IDEMPOTENCY_TTL_MS) addIdempotencyCache.delete(key)
+  }
+  while (addIdempotencyCache.size > ADD_IDEMPOTENCY_MAX) {
+    const oldest = addIdempotencyCache.keys().next().value
+    if (oldest === undefined) break
+    addIdempotencyCache.delete(oldest)
+  }
+}
+
 /** 解析结果：目标目录、最终文件名、分类与重名信息 */
 export interface ResolvedTarget {
   url: string
@@ -101,13 +137,53 @@ export async function resolveForUrl(url: string, fileNameHint: unknown): Promise
  * headers 是唯一例外，且**必须净化后才下发**（见 sanitizeRequestHeaders）：
  * 浏览器扩展能把当前页面的 Cookie/Referer 带过来，否则需要登录的站点（网盘、论坛附件）
  * 从浏览器发起必然 401/403——这是扩展与独立下载器体验差距最大的一处。
+ *
+ * requestId（可选）是调用方生成的幂等键：扩展批量发送某项超时后重发、或 SW 被回收后续传时，
+ * 同一 requestId 在 ADD_IDEMPOTENCY_TTL_MS 内只建一个任务，重复请求返回第一次的结果并标记
+ * deduplicated——否则慢站点下"任务其实已建好、扩展却标成失败"后用户重点一次就会重复建任务。
+ * 只缓存成功结果：失败的重试应当真的再试一次。
  */
 export async function buildAdd(
   host: AddHost,
   url: string,
   fileNameHint: unknown,
+  rawHeaders: unknown,
+  requestId?: unknown
+): Promise<AddResult> {
+  const key = normalizeRequestId(requestId)
+  if (!key) return buildAddUncached(host, url, fileNameHint, rawHeaders)
+
+  pruneAddIdempotency()
+  const cached = addIdempotencyCache.get(key)
+  if (cached) {
+    host.logger.info(`扩展重复提交建任务请求（requestId=${key}），返回已有任务 ${String(cached.result.payload.gid ?? '')}`)
+    return { status: cached.result.status, payload: { ...cached.result.payload, deduplicated: true } }
+  }
+  const inFlight = addInFlight.get(key)
+  if (inFlight) {
+    host.logger.info(`扩展重复提交建任务请求（requestId=${key}），复用进行中的请求`)
+    const shared = await inFlight
+    return { status: shared.status, payload: { ...shared.payload, deduplicated: true } }
+  }
+
+  const running = buildAddUncached(host, url, fileNameHint, rawHeaders)
+  addInFlight.set(key, running)
+  try {
+    const result = await running
+    if (result.status === 200) addIdempotencyCache.set(key, { at: Date.now(), result })
+    return result
+  } finally {
+    addInFlight.delete(key)
+  }
+}
+
+/** 真正建任务（不做去重）；由 buildAdd 调用 */
+async function buildAddUncached(
+  host: AddHost,
+  url: string,
+  fileNameHint: unknown,
   rawHeaders: unknown
-): Promise<{ status: number; payload: Record<string, unknown> }> {
+): Promise<AddResult> {
   if (!isAllowedDownloadUri(url)) {
     return { status: 400, payload: { ok: false, code: 'invalid_url', error: 'Unsupported url' } }
   }

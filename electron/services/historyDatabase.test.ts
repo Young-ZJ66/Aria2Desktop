@@ -59,6 +59,19 @@ function makeTask(gid: string, completedAt: number): Record<string, unknown> {
 }
 
 describe('增量写入与删除（SQLite 后端）', () => {
+  it('getOne 按 gid 读单条记录；缺失、损坏的记录返回 null', () => {
+    const db = openDb(dbPath)
+    db.saveOne('a', { ...makeTask('a', 1), dir: 'E:/downloads/sub' })
+
+    expect(db.getOne('a')).toMatchObject({ gid: 'a', dir: 'E:/downloads/sub' })
+    expect(db.getOne('missing')).toBeNull()
+
+    // 直接写一条坏 JSON 进去：单条损坏不影响读取，也不抛错
+    const raw = (db as unknown as { db: { prepare: (sql: string) => { run: (...values: unknown[]) => void } } }).db
+    raw.prepare('INSERT OR REPLACE INTO download_history (gid, task_json) VALUES (?, ?)').run('broken', '{ broken')
+    expect(db.getOne('broken')).toBeNull()
+    expect(db.getOne('a')).toMatchObject({ gid: 'a' })
+  })
   it('saveOne 写入后 loadAll 能读回，且不触碰其他行', () => {
     const db = openDb(dbPath)
     expect(db.enabled).toBe(true)
@@ -134,7 +147,7 @@ describe('增量写入与删除（SQLite 后端）', () => {
     const db = openDb(dbPath)
     // HISTORY_MAX_ROWS 是 5 万，测试不可能真插 5 万行再裁；直接把常量当语义断言：
     // 用小规模验证"裁剪方向"——手动构造 3 行，把常量借道 SQL 验证太绕，
-    // 所以这里改为验证常量值本身 + saveAll 全量路径的 NOT IN 删除仍工作。
+    // 所以这里改为验证常量值本身 + saveAll 全量路径删除"已不在集合中的记录"仍工作。
     expect(HISTORY_MAX_ROWS).toBe(50_000)
 
     db.saveOne('old', makeTask('old', 1))
@@ -145,6 +158,24 @@ describe('增量写入与删除（SQLite 后端）', () => {
     const kept: Record<string, unknown> = { mid: makeTask('mid', 2), new: makeTask('new', 3) }
     expect(db.saveAll(kept)).toEqual({ success: true })
     expect(Object.keys(db.loadAll()).sort()).toEqual(['mid', 'new'])
+  })
+
+  // SQLite 单条语句的绑定变量有上限（内置 SQLite 为 32766 个，超过报 "too many SQL variables"），
+  // 而 HISTORY_MAX_ROWS 是 5 万：全量保存若把全部 gid 绑进一条 NOT IN，历史一多每次保存都会失败回滚。
+  it('saveAll 超过 32766 条时不受绑定变量上限影响，且仍会删掉已不在集合中的记录', { timeout: 60_000 }, () => {
+    const db = openDb(dbPath)
+    const staleSeed: Record<string, unknown> = {}
+    for (let i = 0; i < 3; i++) staleSeed['stale' + i] = makeTask('stale' + i, i)
+    expect(db.saveAll(staleSeed).success).toBe(true)
+
+    const total = 32_800
+    const data: Record<string, unknown> = {}
+    for (let i = 0; i < total; i++) data['g' + i] = makeTask('g' + i, i)
+    expect(db.saveAll(data)).toEqual({ success: true })
+    expect(db.getStats().count).toBe(total)
+    const all = db.loadAll()
+    expect(Object.keys(all)).toHaveLength(total)
+    expect(all.stale0).toBeUndefined()
   })
 })
 

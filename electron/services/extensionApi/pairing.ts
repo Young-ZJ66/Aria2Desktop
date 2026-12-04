@@ -13,6 +13,8 @@
  * 确认框会展示**净化后**的扩展名称 / ID / 来源 / 版本，以及本次实际签发的 scope 列表：
  * 请求体里的任意字符串先经 sanitizeExtensionName / normalizeExtensionVersionHeader 处理，
  * ID 由 extensionIdFromOrigin 从 Origin 解析（非 32 位 [a-p] 一律按"未知"展示），原始请求体不进对话框。
+ * 确认框有三个按钮：「允许（不含删除）」「允许并可删除任务」「拒绝」；回车 / Esc 一律视为拒绝，
+ * tasks:delete 只在用户明确选择时才签发。
  * 需要把可配对的扩展 ID 收紧到已知名单时，设置 ARIA2_EXTENSION_ALLOWED_IDS（逗号/空格分隔）。
  */
 import type http from 'node:http'
@@ -28,6 +30,7 @@ import {
   DEFAULT_EXTENSION_TOKEN_SCOPES,
   extensionIdFromOrigin,
   isExtensionOrigin,
+  normalizeTokenScopes,
   normalizeExtensionVersionHeader,
   sanitizeExtensionName,
   type ExtensionPairingInfo,
@@ -122,31 +125,32 @@ export async function handlePairingRequest(
   }
 
   // 默认令牌只授予最小可用 scope（中1）：download:add / tasks:read / tasks:control / stream:control。
-  // 队列移除（remove）需要 tasks:delete，默认不签发；弹窗按这份实际列表展示能力，不做过度承诺。
+  // 队列移除（remove）需要 tasks:delete：确认框提供「允许并可删除任务」按钮，只有用户明确选择时才签发；
+  // 弹窗按本次实际签发的列表展示能力，不做过度承诺。
   const scopes = [...DEFAULT_EXTENSION_TOKEN_SCOPES]
 
-  let allowed = false
+  let grant: PairingGrant = 'denied'
   try {
     // 确认链（D-06）：调用方注入的带信息确认框 → 服务内置的带信息对话框 → 旧的固定文案确认。
     // 之所以内置一份而不是要求 main.ts 注入：D-06 只改服务层就能落地，不必和正在改 main.ts 的分支冲突。
     if (host.deps.confirmPairingWithInfo) {
-      allowed = await host.deps.confirmPairingWithInfo(info)
+      grant = (await host.deps.confirmPairingWithInfo(info)) ? 'default' : 'denied'
     } else if (typeof dialog?.showMessageBox === 'function') {
-      allowed = await showPairingDialog(info, scopes)
+      grant = await showPairingGrantDialog(info)
     } else {
       // 无 GUI 环境（自动化脚本/无 dialog 的宿主）兜底到旧回调
-      allowed = await host.deps.confirmPairing()
+      grant = (await host.deps.confirmPairing()) ? 'default' : 'denied'
     }
   } catch (error) {
     // 对话框本身失败（宿主无 GUI、dialog 未就绪）时不能静默放行，回落到旧确认
     host.logger.warn('扩展配对确认框不可用，回落到旧确认流程:', error)
     try {
-      allowed = await host.deps.confirmPairing()
+      grant = (await host.deps.confirmPairing()) ? 'default' : 'denied'
     } catch {
-      allowed = false
+      grant = 'denied'
     }
   }
-  if (!allowed) {
+  if (grant === 'denied') {
     host.logger.warn('用户拒绝了浏览器扩展的配对请求')
     host.send(res, 403, { ok: false, code: 'pairing_denied', error: 'Denied by user' })
     return
@@ -155,16 +159,20 @@ export async function handlePairingRequest(
   // 签发受限 token：**不再把 RPC 密钥交给扩展**（D-06）。
   // 密钥能删任意文件、改任意配置；token 只能做 scope 里列出的事（默认四项），
   // 且可在设置页按扩展单独撤销，泄露面小得多。
+  // 用户在确认框里选择了「允许并可删除任务」时，额外授予 tasks:delete（按规范顺序排列）。
+  const grantedScopes = grant === 'with-delete' ? normalizeTokenScopes([...scopes, 'tasks:delete']) : scopes
   const token = createExtensionToken()
   host.store().add({
     token,
-    scopes,
+    scopes: grantedScopes,
     extensionId: info.extensionId,
     extensionName: info.name,
     origin: info.origin,
     createdAt: Date.now()
   })
-  host.logger.info('已允许浏览器扩展配对（' + info.name + ' / ' + (info.extensionId || 'unknown') + '）')
+  host.logger.info(
+    '已允许浏览器扩展配对（' + info.name + ' / ' + (info.extensionId || 'unknown') + '）' + (grant === 'with-delete' ? '，含删除权限' : '')
+  )
 
   // 刚签发的 token 可能让"原本没有凭据所以没监听"的接口具备监听条件
   host.apply()
@@ -173,7 +181,7 @@ export async function handlePairingRequest(
   host.send(res, 200, {
     ok: true,
     token,
-    scopes,
+    scopes: grantedScopes,
     port: fresh?.aria2?.port ?? 6800,
     extensionId: info.extensionId
   })
@@ -208,17 +216,22 @@ export function describeGrantedScopes(scopes: readonly ExtensionTokenScope[], lo
 }
 
 /**
- * 默认的配对确认框（D-06）：调用方未注入 confirmPairingWithInfo 时使用。
+ * 配对确认框（D-06）：调用方未注入 confirmPairingWithInfo 时使用；三个按钮依次为
+ * 「允许（不含删除）」「允许并可删除任务」「拒绝」，返回值见 PairingGrant。
  * 展示净化后的扩展名称/ID/来源/版本，以及本次实际签发的 scope 能力行，
  * 让用户能判断"是不是我刚装的那个扩展、它到底能做什么"。
  */
-export async function showPairingDialog(
+export type PairingGrant = 'denied' | 'default' | 'with-delete'
+
+export async function showPairingGrantDialog(
   info: ExtensionPairingInfo,
   scopes: readonly ExtensionTokenScope[] = DEFAULT_EXTENSION_TOKEN_SCOPES
-): Promise<boolean> {
+): Promise<PairingGrant> {
   const locale = runtimeMainLocale() === 'en' ? 'en' : 'zh'
   const copy = extensionPairingCopy(locale)
   const granted = describeGrantedScopes(scopes, locale)
+  // 调用方已经把 tasks:delete 放进本次 scope 时，不再显示"额外授予"的说明
+  const offersDelete = !scopes.includes('tasks:delete')
   const detail = [
     copy.labelName + '：' + info.name,
     copy.labelExtensionId + '：' + (info.extensionId || copy.unknown),
@@ -226,16 +239,30 @@ export async function showPairingDialog(
     info.version ? copy.labelVersion + '：' + info.version : '',
     '',
     granted,
+    offersDelete ? copy.deleteHint : '',
     copy.cannotDo
   ].filter((line) => line !== '').join('\n')
   const result = await dialog.showMessageBox({
     type: 'question',
-    buttons: [copy.allow, copy.deny],
-    defaultId: 0,
-    cancelId: 1,
+    // 顺序有意把「不含删除」的允许放在最前：习惯了两按钮对话框、随手点最左侧按钮的用户不会误授删除权限。
+    buttons: [copy.allow, copy.allowWithDelete, copy.deny],
+    // 默认按钮与取消按钮都是"拒绝"：回车 / Esc 一律视为拒绝，放行必须是有意识的点击
+    // （与 main.ts 的兜底对话框一致）。
+    defaultId: 2,
+    cancelId: 2,
     title: copy.title,
     message: copy.message,
     detail
   })
-  return result.response === 0
+  if (result.response === 0) return 'default'
+  if (result.response === 1) return 'with-delete'
+  return 'denied'
+}
+
+/** 兼容只关心"是否允许"的调用方：选择任一「允许」按钮都算允许 */
+export async function showPairingDialog(
+  info: ExtensionPairingInfo,
+  scopes: readonly ExtensionTokenScope[] = DEFAULT_EXTENSION_TOKEN_SCOPES
+): Promise<boolean> {
+  return (await showPairingGrantDialog(info, scopes)) !== 'denied'
 }

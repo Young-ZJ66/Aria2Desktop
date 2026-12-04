@@ -272,6 +272,54 @@ describe('HTTP 请求防护', () => {
     expect(res.out.status).toBe(200)
   })
 
+  it('trustProxy 且来自回环对端时，按代理转发的外部 Host 校验并比较同源', async () => {
+    const server = makeServer({ webConsole: { token: MASTER, trustProxy: true } })
+    server.trustProxy = true
+    const session = await login(server)
+    expect(session.out.status).toBe(200)
+    const body = JSON.stringify({ uris: ['https://example.com/a.bin'] })
+    // 反向代理终止 TLS 时浏览器地址栏是外部域名：代理把它放进 X-Forwarded-Host，或原样保留 Host。
+    // 修复前这两种请求都卡在 Host 回环名单或 Origin 不匹配上，经代理的写操作全部 403。
+    const variants: Record<string, string>[] = [{ 'x-forwarded-host': 'dl.example.com' }, { host: 'dl.example.com' }]
+    for (const headers of variants) {
+      rpcMock.mockResolvedValueOnce('gid-proxy')
+      const res = makeRes()
+      await server.handle(makeReq('POST', '/api/tasks', { cookie: session.cookie, origin: 'https://dl.example.com', ...headers }, body), res.res, [])
+      expect(res.out.status).toBe(200)
+    }
+    // 同源校验没有放松：外部站点发起的写请求仍然被挡住
+    const res = makeRes()
+    await server.handle(makeReq('POST', '/api/tasks', { cookie: session.cookie, origin: 'https://evil.example.com', 'x-forwarded-host': 'dl.example.com' }, body), res.res, [])
+    expect(res.out.status).toBe(403)
+    expect(JSON.parse(res.out.body || '{}').error).toBe('origin_mismatch')
+    // 读接口同理：外部 Host 配 Bearer 令牌可以访问
+    const status = makeRes()
+    await server.handle(makeReq('GET', '/api/status', { authorization: 'Bearer ' + MASTER, host: 'dl.example.com', 'x-forwarded-proto': 'https' }), status.res, [])
+    expect(status.out.status).toBe(200)
+  })
+
+  it('trustProxy 关闭或对端不是回环地址时忽略 X-Forwarded-Host，安全性不下降', async () => {
+    const server = makeServer({ webConsole: { token: MASTER, trustProxy: true } })
+    server.trustProxy = true
+    const session = await login(server)
+    const body = JSON.stringify({ uris: ['https://example.com/a.bin'] })
+    // 对端不是回环地址（例如局域网直连并伪造代理头）：不采信 X-Forwarded-Host
+    const spoofed = makeRes()
+    await server.handle(makeReq('POST', '/api/tasks', { cookie: session.cookie, origin: 'https://dl.example.com', 'x-forwarded-host': 'dl.example.com' }, body, '192.168.1.20'), spoofed.res, [])
+    expect(spoofed.out.status).toBe(403)
+    expect(JSON.parse(spoofed.out.body || '{}').error).toBe('origin_mismatch')
+    // 畸形的 X-Forwarded-Host 不被采信：回落到原始 Host，外部 Origin 仍然不匹配
+    const malformed = makeRes()
+    await server.handle(makeReq('POST', '/api/tasks', { cookie: session.cookie, origin: 'https://dl.example.com', 'x-forwarded-host': 'bad host' }, body), malformed.res, [])
+    expect(malformed.out.status).toBe(403)
+    expect(JSON.parse(malformed.out.body || '{}').error).toBe('origin_mismatch')
+    // trustProxy 关闭：外部 Host 与代理头一律按直连处理（与修复前一致）
+    const plain = makeServer({ webConsole: { token: MASTER } })
+    const direct = makeRes()
+    await plain.handle(makeReq('GET', '/api/status', { authorization: 'Bearer ' + MASTER, host: 'evil.example.com', 'x-forwarded-host': 'dl.example.com' }), direct.res, [])
+    expect(direct.out.status).toBe(403)
+  })
+
   it('DELETE /api/session 缺凭据返回 401，Bearer 有效可退出', async () => {
     const server = makeServer({ webConsole: { token: MASTER } })
     let res = makeRes()

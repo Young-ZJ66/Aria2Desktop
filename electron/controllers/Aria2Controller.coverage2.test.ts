@@ -45,6 +45,7 @@ function makeManager(overrides: Record<string, any> = {}) {
     setEngineCrashListener: vi.fn(),
     setEngineGaveUpListener: vi.fn(),
     getProcessInfo: vi.fn(() => ({ isRunning: true, pid: 4242, retryCount: 0, config: {}, isAria2Available: true, resourceInfo: {} })),
+    getRunningRpc: vi.fn(() => null),
     gracefulHook: null as unknown,
     ...overrides
   }
@@ -247,7 +248,7 @@ describe('initialize', () => {
 describe('优雅关闭钩子', () => {
   async function hookOf(controller: Controller) {
     await controller.initialize()
-    return state.manager.gracefulHook as () => Promise<void>
+    return state.manager.gracefulHook as (rpc?: { port: number; secret: string }) => Promise<void>
   }
 
   it('先保存会话再请求关闭', async () => {
@@ -257,6 +258,26 @@ describe('优雅关闭钩子', () => {
     state.rpcCalls = []
     await hook()
     expect(state.rpcCalls.map(call => call.method)).toEqual(['aria2.saveSession', 'aria2.shutdown'])
+  })
+
+  it('管理器带上了运行中进程的端口/密钥时，保存会话与关闭都按它发送（配置已改也不是新值）', async () => {
+    state.settings = baseSettings({ aria2: { host: 'localhost', port: 6800, secret: 's', protocol: 'http', path: '/jsonrpc' } })
+    const controller = await loadController()
+    const hook = await hookOf(controller)
+    state.rpcCalls = []
+    await hook({ port: 7100, secret: 'old-secret' })
+    expect(state.rpcCalls.map(call => call.method)).toEqual(['aria2.saveSession', 'aria2.shutdown'])
+    expect(state.rpcCalls.every(call => call.port === 7100 && call.secret === 'old-secret')).toBe(true)
+  })
+
+  it('钩子未带参数时退回进程管理器记录的运行中 RPC，而不是设置里的当前值', async () => {
+    state.managerSeed = { getRunningRpc: () => ({ port: 7200, secret: 'running-secret' }) }
+    state.settings = baseSettings({ aria2: { host: 'localhost', port: 6800, secret: 's', protocol: 'http', path: '/jsonrpc' } })
+    const controller = await loadController()
+    const hook = await hookOf(controller)
+    state.rpcCalls = []
+    await hook()
+    expect(state.rpcCalls[0]).toMatchObject({ port: 7200, secret: 'running-secret' })
   })
 
   it('保存失败但无未完成任务时只记 info', async () => {
@@ -406,6 +427,17 @@ describe('关闭与重启', () => {
     expect(state.rpcCalls.map(call => call.method)).toEqual(['aria2.shutdown'])
   })
 
+  it('配置里的端口已改时，requestShutdown/requestShutdownAndWait 仍针对运行中进程的旧端口', async () => {
+    state.managerSeed = { getRunningRpc: () => ({ port: 7100, secret: 'old-secret' }) }
+    const controller = await loadController()
+    await controller.initialize()
+    state.rpcCalls = []
+    controller.requestShutdown()
+    expect(state.rpcCalls[0]).toMatchObject({ port: 7100, secret: 'old-secret', method: 'aria2.shutdown' })
+    await controller.requestShutdownAndWait(100)
+    expect(state.shutdownOptions.getPort()).toBe(7100)
+  })
+
   it('requestShutdownAndWait 在管理器缺失时直接成功', async () => {
     const controller = await loadController()
     const result = await controller.requestShutdownAndWait()
@@ -473,6 +505,16 @@ describe('applyTrackerList', () => {
     expect(result).toEqual({ success: true })
     expect(state.managerCalls.some(call => call.includes('bt-tracker'))).toBe(true)
     expect(state.rpcCalls.map(call => call.method)).toContain('aria2.changeGlobalOption')
+  })
+
+  it('配置里的端口已改时，即时下发仍针对运行中进程的旧端口', async () => {
+    // 与保存会话/关闭同理：改端口后的 1.5 秒窗口里，运行中的引擎只认启动时的端口/密钥
+    state.managerSeed = { getRunningRpc: () => ({ port: 7100, secret: 'old-secret' }) }
+    const controller = await loadController()
+    await controller.initialize()
+    state.rpcCalls = []
+    expect(controller.applyTrackerList('udp://a:1')).toEqual({ success: true })
+    expect(state.rpcCalls).toMatchObject([{ port: 7100, secret: 'old-secret', method: 'aria2.changeGlobalOption' }])
   })
 
   it('引擎未初始化时返回错误', async () => {

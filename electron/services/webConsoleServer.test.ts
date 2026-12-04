@@ -4,6 +4,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { request } from 'node:http'
 
 const { rpcMock, settingsRef, saveMock } = vi.hoisted(() => ({
   rpcMock: vi.fn(),
@@ -769,6 +770,194 @@ describe('WebConsoleServer.apply 并发重启', () => {
     expect((await server.apply()).running).toBe(false)
     expect(server.getStatus().running).toBe(false)
     await expect(fetch('http://127.0.0.1:' + String(port) + '/api/status')).rejects.toThrow()
+  })
+})
+
+type HttpResult = {
+  status?: number
+  headers: Record<string, string>
+  body: string
+  error?: string
+  /** 这次请求是否复用了 agent 池里已有的连接（服务端没有关连接才会为 true） */
+  reusedSocket: boolean
+}
+
+/**
+ * 真实 HTTP 往返才会暴露的问题：请求体超限时，413 不能等到连接被重置之后才想写。
+ * 走默认 agent（keep-alive）：既看 413 能否到达客户端，也看这条连接之后还能不能复用。
+ */
+function httpRoundTrip(port: number, options: { method: string; path: string; body?: string }): Promise<HttpResult> {
+  return new Promise((resolve) => {
+    const result: HttpResult = { headers: {}, body: '', reusedSocket: false }
+    let responseEnded = false
+    let requestFinished = false
+    let settled = false
+    // 等响应读完、请求也写完（连接回到 agent 池）再返回，下一个请求才有机会复用这条连接
+    const settle = () => {
+      if (settled || !(responseEnded && requestFinished)) return
+      settled = true
+      resolve(result)
+    }
+    const req = request(
+      {
+        host: '127.0.0.1',
+        port,
+        method: options.method,
+        path: options.path,
+        headers: { authorization: 'Bearer ' + MASTER, 'content-type': 'application/json' }
+      },
+      (res) => {
+        result.status = res.statusCode
+        result.headers = res.headers as Record<string, string>
+        result.reusedSocket = (req as unknown as { reusedSocket?: boolean }).reusedSocket === true
+        res.setEncoding('utf8')
+        res.on('data', (chunk: string) => { result.body += chunk })
+        res.on('end', () => { responseEnded = true; settle() })
+      }
+    )
+    // 连接在响应写出前被服务端重置时，客户端只会拿到 ECONNRESET / socket hang up
+    req.on('error', (error) => {
+      result.error = String(error)
+      responseEnded = true
+      requestFinished = true
+      settle()
+    })
+    req.on('finish', () => { requestFinished = true; settle() })
+    if (options.body !== undefined) req.end(options.body)
+    else req.end()
+  })
+}
+
+describe('WebConsoleServer.apply 热生效', () => {
+  type Listening = { server: unknown; trustProxy: boolean }
+
+  it('细粒度令牌的 lastUsedAt 写回不重启监听，已登录的会话保持有效', async () => {
+    const port = 39761
+    const base = 'http://127.0.0.1:' + String(port)
+    const tokens = [{ id: 'ro', name: '只读', token: 'readonly-token-abcdef', scopes: ['tasks:read'] }]
+    const server = makeServer({ webConsole: { enabled: true, port, token: MASTER, allowedIps: [], tokens } })
+    rpcMock.mockResolvedValue([])
+    const started = await server.apply()
+    expect(started.running).toBe(true)
+    try {
+      const listening = (server as unknown as Listening).server
+      // 模拟浏览器用细粒度令牌换到会话 Cookie
+      const login = await fetch(base + '/api/session', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token: tokens[0].token })
+      })
+      expect(login.status).toBe(200)
+      const cookie = String(login.headers.get('set-cookie') || '').split(';')[0]
+      expect(cookie).not.toBe('')
+      // 细粒度令牌首次使用会写回 lastUsedAt；真实环境里这次保存触发 store 监听再调一次 apply()
+      settingsRef.current = {
+        webConsole: { enabled: true, port, token: MASTER, allowedIps: [], tokens: [{ ...tokens[0], lastUsedAt: new Date().toISOString() }] }
+      }
+      const reapplied = await server.apply()
+      expect(reapplied).toMatchObject({ running: true, port })
+      expect((server as unknown as Listening).server).toBe(listening)
+      expect(server.getStatus().running).toBe(true)
+      const status = await fetch(base + '/api/status', { headers: { cookie } })
+      // 以前这里收到 401：监听被重启，服务端会话表随之清空，用户每分钟被踢下线一次
+      expect(status.status).toBe(200)
+    } finally {
+      await server.stop()
+    }
+  })
+
+  it('修改主令牌与 trustProxy 同样热生效：旧令牌立即失效，监听实例不变', async () => {
+    const port = 39762
+    const base = 'http://127.0.0.1:' + String(port)
+    const server = makeServer({ webConsole: { enabled: true, port, token: MASTER, allowedIps: [] } })
+    rpcMock.mockResolvedValue([])
+    await server.apply()
+    try {
+      const listening = (server as unknown as Listening).server
+      const NEW_MASTER = 'rotated-master-token-741852'
+      settingsRef.current = { webConsole: { enabled: true, port, token: NEW_MASTER, allowedIps: [], trustProxy: true } }
+      const result = await server.apply()
+      expect(result).toMatchObject({ running: true, port, token: NEW_MASTER })
+      expect((server as unknown as Listening).server).toBe(listening)
+      expect((server as unknown as Listening).trustProxy).toBe(true)
+      const stale = await fetch(base + '/api/status', { headers: { authorization: 'Bearer ' + MASTER } })
+      expect(stale.status).toBe(401)
+      const fresh = await fetch(base + '/api/status', { headers: { authorization: 'Bearer ' + NEW_MASTER } })
+      expect(fresh.status).toBe(200)
+    } finally {
+      await server.stop()
+    }
+  })
+
+  it('端口变化时仍然重启监听：只有监听签名不变才走热生效', async () => {
+    const server = makeServer({ webConsole: { enabled: true, port: 39763, token: MASTER, allowedIps: [] } })
+    rpcMock.mockResolvedValue([])
+    await server.apply()
+    try {
+      const listening = (server as unknown as Listening).server
+      settingsRef.current = { webConsole: { enabled: true, port: 39764, token: MASTER, allowedIps: [] } }
+      const result = await server.apply()
+      expect(result).toMatchObject({ running: true, port: 39764 })
+      expect((server as unknown as Listening).server).not.toBe(listening)
+      await expect(fetch('http://127.0.0.1:39763/api/status')).rejects.toThrow()
+      const moved = await fetch('http://127.0.0.1:39764/api/status', { headers: { authorization: 'Bearer ' + MASTER } })
+      expect(moved.status).toBe(200)
+    } finally {
+      await server.stop()
+    }
+  })
+
+  it('运行中改出弱令牌时仍然停服：热生效不等于放弃校验', async () => {
+    const port = 39765
+    const server = makeServer({ webConsole: { enabled: true, port, token: MASTER, allowedIps: [] } })
+    await server.apply()
+    try {
+      settingsRef.current = {
+        webConsole: {
+          enabled: true,
+          port,
+          token: MASTER,
+          allowedIps: [],
+          tokens: [{ id: 'weak', name: '弱', token: 'aaaaaaaaaaaaaaaa', scopes: ['tasks:read'] }]
+        }
+      }
+      const result = await server.apply()
+      expect(result.running).toBe(false)
+      expect(result.error).toContain('细粒度令牌')
+      expect(server.getStatus().running).toBe(false)
+      await expect(fetch('http://127.0.0.1:' + String(port) + '/api/status')).rejects.toThrow()
+    } finally {
+      await server.stop()
+    }
+  })
+})
+
+describe('WebConsoleServer 请求体超限', () => {
+  it('请求体超过 1MB 时客户端收到 413 响应而不是被重置连接，且这条 keep-alive 连接之后照常可用', async () => {
+    const port = 39766
+    const server = makeServer({ webConsole: { enabled: true, port, token: MASTER, allowedIps: [] } })
+    try {
+      expect((await server.apply()).running).toBe(true)
+      const oversized = await httpRoundTrip(port, {
+        method: 'POST',
+        path: '/api/tasks',
+        body: JSON.stringify({ uris: ['https://example.com/a.bin'], pad: 'x'.repeat(1024 * 1024 + 10) })
+      })
+      expect(oversized.error).toBeUndefined()
+      expect(oversized.status).toBe(413)
+      expect(JSON.parse(oversized.body)).toEqual({ ok: false, error: 'Request body too large', code: 'request_body_too_large' })
+      // 不能在请求体读完前关连接：内核会对未读数据回 RST，客户端读不到响应。保持 keep-alive，
+      // 剩余请求体由 Node 丢弃，随后同一连接上的请求照常处理（agent 复用同一个 socket 才算）。
+      expect(String(oversized.headers.connection || '').toLowerCase()).not.toBe('close')
+      expect(rpcMock).not.toHaveBeenCalled()
+      rpcMock.mockResolvedValue([])
+      const next = await httpRoundTrip(port, { method: 'GET', path: '/api/status' })
+      expect(next.error).toBeUndefined()
+      expect(next.reusedSocket).toBe(true)
+      expect(next.status).toBe(200)
+    } finally {
+      await server.stop()
+    }
   })
 })
 

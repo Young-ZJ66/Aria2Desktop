@@ -67,8 +67,19 @@ export class WatchFolderService {
   private timer: NodeJS.Timeout | null = null
   /** 进行中的扫描（按文件夹 id）：ticker 与 scan-now 并发时共享同一次扫描 */
   private pendingScans = new Map<string, Promise<WatchScanResult>>()
-  /** 上一轮扫描看到的文件大小（path→size）：稳定性判定基准，纯内存，重启后重新学习 */
-  private lastSizes = new Map<string, number>()
+  /**
+   * 上一轮扫描看到的文件大小（文件夹 id → path→size）：稳定性判定基准，纯内存，重启后重新学习。
+   * 必须按文件夹分开记：每个文件夹扫描结束只替换自己的那一份。早先只有一张表，
+   * 第二个文件夹扫完就把第一个文件夹的基准清空，两个以上文件夹时文件永远凑不齐
+   * "两轮大小一致"，导入一次都不会触发。
+   */
+  private lastSizes = new Map<string, Map<string, number>>()
+  /**
+   * 已成功导入但源文件没能清理掉的文件（path → 导入时的 size/mtime）。
+   * 这些文件的哈希已记录，之后每跳直接跳过：文件没变就不再重算哈希、不再重复写
+   * "清理失败"日志；文件被改写（size/mtime 变化）则视为新投递正常处理。
+   */
+  private uncleanedImports = new Map<string, { size: number; mtimeMs: number }>()
   /** 供 ipcSecurity 工厂使用的窗口取值器（与 trackerSubscriptionService 口径一致） */
   private windowRef = () => this.windowController.getMainWindow()
 
@@ -164,7 +175,9 @@ export class WatchFolderService {
     const seenHashes = new Set(this.getSeenHashes())
     const logEntries: AutoImportLogEntry[] = []
     let imported = 0
-    // 本轮扫描观察到的大小：结束后整体替换 lastSizes（消失的文件自然失忆）
+    // 上一轮的尺寸基准只取本文件夹的那一份
+    const previousSizes = this.lastSizes.get(id)
+    // 本轮扫描观察到的大小：结束后只替换本文件夹在 lastSizes 里的那一份（消失的文件自然失忆）
     const currentSizes = new Map<string, number>()
 
     for (const name of names) {
@@ -179,11 +192,15 @@ export class WatchFolderService {
       if (!stat.isFile()) continue
       currentSizes.set(filePath, stat.size)
 
+      // 已导入但源文件没清理掉的：内容没变就不再处理（哈希已记录，重复处理只会刷日志）
+      const uncleaned = this.uncleanedImports.get(filePath)
+      if (uncleaned && uncleaned.size === stat.size && uncleaned.mtimeMs === stat.mtimeMs) continue
+
       // 扩展名过滤：不在处理名单里的文件完全不碰（不记哈希、不写日志）
       if (!extensionSet.has(path.extname(name).toLowerCase())) continue
 
       // 稳定性门槛：正在写入的文件（mtime 太新 / 大小较上轮有变化）本轮先观察
-      const previousSize = this.lastSizes.get(filePath)
+      const previousSize = previousSizes?.get(filePath)
       const mtimeAge = Date.now() - stat.mtimeMs
       if (mtimeAge < STABLE_MTIME_MS || previousSize === undefined || previousSize !== stat.size) continue
 
@@ -201,7 +218,7 @@ export class WatchFolderService {
       }
 
       try {
-        const fileImported = await this.importFile(folder, filePath, name, logEntries)
+        const fileImported = await this.importFile(folder, filePath, name, stat, logEntries)
         imported += fileImported
         // 只有导入完成（或明确"无需导入"）才记哈希：失败必须能重试
         seenHashes.add(hash)
@@ -212,7 +229,14 @@ export class WatchFolderService {
       }
     }
 
-    this.lastSizes = currentSizes
+    this.lastSizes.set(id, currentSizes)
+    // 已不在文件夹里的"待清理"记录随之丢弃，避免长期运行时无限累积
+    const folderPrefix = path.join(folder.path, path.sep)
+    for (const pendingPath of this.uncleanedImports.keys()) {
+      if (!currentSizes.has(pendingPath) && pendingPath.startsWith(folderPrefix)) {
+        this.uncleanedImports.delete(pendingPath)
+      }
+    }
     if (seenHashes.size > 0) this.setSeenHashes(Array.from(seenHashes))
     this.appendLog(logEntries)
     this.patchFolder(id, { lastScanAt: new Date().toISOString(), lastError: null })
@@ -228,12 +252,13 @@ export class WatchFolderService {
   /**
    * 按扩展名导入一个（已判定稳定的）文件。
    * 成功返回导入条数并写 added 日志；失败抛异常由调用方写 error 日志。
-   * 导入完成后负责删除/移动源文件。
+   * 导入完成后负责删除/移动源文件（stat 是扫描时取到的，供清理失败时留档）。
    */
   private async importFile(
     folder: WatchFolderConfig,
     filePath: string,
     fileName: string,
+    stat: fs.Stats,
     logEntries: AutoImportLogEntry[]
   ): Promise<number> {
     // 目标地址参数：配置了 dir 才下发（aria2 端缺省目录由全局配置决定）
@@ -244,7 +269,7 @@ export class WatchFolderService {
       const base64 = (await fs.promises.readFile(filePath)).toString('base64')
       const gid = await this.rpc('aria2.addTorrent', [base64, [], options])
       logEntries.push(this.buildLogEntry(folder, fileName, 'added', undefined, gid))
-      await this.cleanupSource(folder, filePath, logEntries)
+      await this.cleanupSource(folder, filePath, stat, logEntries)
       return 1
     }
 
@@ -253,7 +278,7 @@ export class WatchFolderService {
       // addMetalink 对多文件 metalink 返回 gid 数组，拼成可读字符串进日志
       const gid = await this.rpc('aria2.addMetalink', [base64, options])
       logEntries.push(this.buildLogEntry(folder, fileName, 'added', undefined, gid))
-      await this.cleanupSource(folder, filePath, logEntries)
+      await this.cleanupSource(folder, filePath, stat, logEntries)
       return 1
     }
 
@@ -265,12 +290,27 @@ export class WatchFolderService {
         .filter(line => /^magnet:/i.test(line))
       // 一个磁力行算一条：空文件/纯文本文件不该让扫描报错，静默视为"无需导入"
       if (magnets.length === 0) return 0
+      // 逐条容错：部分磁力添加失败时，已添加的仍算导入成功（记哈希、归档源文件），失败的逐条写日志。
+      // 早先任何一条失败都会让整个文件在下一跳被重新导入，前面已成功的磁力就被重复添加。
+      let added = 0
+      const failures: string[] = []
       for (const magnet of magnets) {
-        const gid = await this.rpc('aria2.addUri', [[magnet], options])
-        logEntries.push(this.buildLogEntry(folder, fileName, 'added', undefined, gid))
+        try {
+          const gid = await this.rpc('aria2.addUri', [[magnet], options])
+          logEntries.push(this.buildLogEntry(folder, fileName, 'added', undefined, gid))
+          added += 1
+        } catch (error) {
+          failures.push(error instanceof Error ? error.message : String(error))
+          logger.warn('[WatchFolder] 磁力链接添加失败:', filePath, magnet, error)
+        }
       }
-      await this.cleanupSource(folder, filePath, logEntries)
-      return magnets.length
+      // 全部失败按整体失败处理：抛出后由调用方记一条文件级错误，文件留在原处下一跳重试
+      if (added === 0) throw new Error(failures.join('; '))
+      for (const message of failures) {
+        logEntries.push(this.buildLogEntry(folder, fileName, 'error', message))
+      }
+      await this.cleanupSource(folder, filePath, stat, logEntries)
+      return added
     }
 
     // 扩展名在生效名单里但没有对应处理器：静默跳过（不记哈希的跳过在 resolveExtensions 一层
@@ -279,7 +319,12 @@ export class WatchFolderService {
   }
 
   /** 导入成功后的源文件清理：按配置删除，否则移入 imported/ 子目录（重名覆盖） */
-  private async cleanupSource(folder: WatchFolderConfig, filePath: string, logEntries: AutoImportLogEntry[]): Promise<void> {
+  private async cleanupSource(
+    folder: WatchFolderConfig,
+    filePath: string,
+    stat: fs.Stats,
+    logEntries: AutoImportLogEntry[]
+  ): Promise<void> {
     try {
       if (folder.deleteAfterImport === true) {
         await fs.promises.rm(filePath, { force: true })
@@ -298,6 +343,8 @@ export class WatchFolderService {
       const fileName = path.basename(filePath)
       logEntries.push(this.buildLogEntry(folder, fileName, 'error', watchError('watch.cleanupFailed', { detail: message })))
       logger.warn('[WatchFolder] 清理源文件失败:', filePath, message)
+      // 留档：之后扫描到同一个（未变化的）文件时直接跳过，不再每 15 秒重算一次哈希、重复写这条日志
+      this.uncleanedImports.set(filePath, { size: stat.size, mtimeMs: stat.mtimeMs })
     }
   }
 
@@ -425,7 +472,16 @@ export class WatchFolderService {
 
   /** 删除配置（内容哈希表是全局的，无法区分来源，保持不动） */
   private deleteFolder(id: string): { success: boolean } {
+    const target = this.getFolders().find(folder => folder.id === id)
     this.saveFolders(this.getFolders().filter(folder => folder.id !== id))
+    // 删除后再也不会扫描它：尺寸基准与"待清理"记录一并丢弃
+    this.lastSizes.delete(id)
+    if (target) {
+      const folderPrefix = path.join(target.path, path.sep)
+      for (const pendingPath of this.uncleanedImports.keys()) {
+        if (pendingPath.startsWith(folderPrefix)) this.uncleanedImports.delete(pendingPath)
+      }
+    }
     return { success: true }
   }
 

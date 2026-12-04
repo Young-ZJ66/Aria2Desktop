@@ -11,6 +11,8 @@ const h = vi.hoisted(() => ({
     dialogEnabled: true,
     dialogArgs: null as null | Record<string, unknown>,
     dialogResponse: 0,
+    /** 为 true 时对话框返回 defaultId（模拟用户直接按回车） */
+    dialogFollowDefault: false,
     dialogError: null as Error | null,
     forceOriginAllowed: false
   }
@@ -23,7 +25,7 @@ vi.mock('electron', () => ({
       return async (args: Record<string, unknown>) => {
         h.state.dialogArgs = args
         if (h.state.dialogError) throw h.state.dialogError
-        return { response: h.state.dialogResponse }
+        return { response: h.state.dialogFollowDefault ? (args.defaultId as number) : h.state.dialogResponse }
       }
     }
   }
@@ -36,12 +38,12 @@ vi.mock('../../utils/mainProcessCopy', () => ({
     locale === 'en'
       ? {
         labelName: 'Name', labelExtensionId: 'Extension ID', labelOrigin: 'Origin', labelVersion: 'Version',
-        unknown: 'Unknown', allow: 'Allow', deny: 'Deny', title: 'Pairing request',
+        unknown: 'Unknown', allow: 'Allow (no delete)', allowWithDelete: 'Allow + remove tasks', deleteHint: 'Delete hint: also removes tasks', deny: 'Deny', title: 'Pairing request',
         message: 'Allow this extension?', cannotDo: 'It cannot read the RPC secret.'
       }
       : {
         labelName: '名称', labelExtensionId: '扩展 ID', labelOrigin: '来源', labelVersion: '版本',
-        unknown: '未知', allow: '允许', deny: '拒绝', title: '配对请求',
+        unknown: '未知', allow: '允许（不含删除）', allowWithDelete: '允许并可删除任务', deleteHint: '删除提示：会额外授予移除任务', deny: '拒绝', title: '配对请求',
         message: '允许该扩展连接吗？', cannotDo: '它不能读取 RPC 密钥。'
       }
 }))
@@ -100,6 +102,7 @@ beforeEach(() => {
   h.state.dialogEnabled = true
   h.state.dialogArgs = null
   h.state.dialogResponse = 0
+  h.state.dialogFollowDefault = false
   h.state.dialogError = null
   h.state.forceOriginAllowed = false
 })
@@ -237,9 +240,40 @@ describe('handlePairingRequest 成功与确认链', () => {
   it('没有注入 confirmPairingWithInfo 时使用内置 dialog，response=0 允许', async () => {
     const { host, add } = makeHost()
     await handlePairingRequest(host as never, makeReq(ORIGIN), res)
-    expect(h.state.dialogArgs).toMatchObject({ type: 'question', buttons: ['允许', '拒绝'], defaultId: 0, cancelId: 1 })
+    expect(h.state.dialogArgs).toMatchObject({ type: 'question', buttons: ['允许（不含删除）', '允许并可删除任务', '拒绝'], defaultId: 2, cancelId: 2 })
     expect(add).toHaveBeenCalledTimes(1)
+    expect(add.mock.calls[0][0].scopes).toEqual(['download:add', 'tasks:read', 'tasks:control', 'stream:control'])
     expect(host.send).toHaveBeenCalledWith(res, 200, expect.objectContaining({ ok: true }))
+  })
+
+  it('内置 dialog 直接回车（返回默认按钮）视为拒绝：不签发令牌', async () => {
+    // 回车/Esc 走的是 defaultId/cancelId，放行必须是有意识的点击（与 main.ts 的兜底对话框一致）
+    h.state.dialogFollowDefault = true
+    const { host, add } = makeHost()
+    await handlePairingRequest(host as never, makeReq(ORIGIN), res)
+    expect(h.state.dialogArgs).toMatchObject({ buttons: ['允许（不含删除）', '允许并可删除任务', '拒绝'], defaultId: 2, cancelId: 2 })
+    expect(add).not.toHaveBeenCalled()
+    expect(host.send).toHaveBeenCalledWith(res, 403, { ok: false, code: 'pairing_denied', error: 'Denied by user' })
+  })
+
+  it('选择「允许并可删除任务」（第二个按钮）时签发含 tasks:delete 的 token 并记录', async () => {
+    h.state.dialogResponse = 1
+    const { host, add } = makeHost()
+    await handlePairingRequest(host as never, makeReq(ORIGIN), res)
+    const record = add.mock.calls[0][0]
+    expect(record.scopes).toEqual(['download:add', 'tasks:read', 'tasks:control', 'tasks:delete', 'stream:control'])
+    expect(host.logger.info).toHaveBeenCalledWith('已允许浏览器扩展配对（浏览器扩展 / ' + CHROME_ID + '）' + '，含删除权限')
+    expect(host.send).toHaveBeenCalledWith(res, 200, expect.objectContaining({ ok: true, token: record.token, scopes: record.scopes }))
+  })
+
+  it('确认框第三个按钮及其它返回值一律视为拒绝', async () => {
+    for (const response of [2, 99]) {
+      h.state.dialogResponse = response
+      const { host, add } = makeHost()
+      await handlePairingRequest(host as never, makeReq(ORIGIN), res)
+      expect(add).not.toHaveBeenCalled()
+      expect(host.send).toHaveBeenCalledWith(res, 403, { ok: false, code: 'pairing_denied', error: 'Denied by user' })
+    }
   })
 
   it('dialog 不可用时回落到 confirmPairing', async () => {
@@ -307,7 +341,10 @@ describe('showPairingDialog', () => {
       ['download:add']
     )
     const args = h.state.dialogArgs!
-    expect(args.buttons).toEqual(['Allow', 'Deny'])
+    expect(args.buttons).toEqual(['Allow (no delete)', 'Allow + remove tasks', 'Deny'])
+    expect(args.defaultId).toBe(2)
+    expect(args.cancelId).toBe(2)
+    expect(String(args.detail)).toContain('Delete hint: also removes tasks')
     expect(args.title).toBe('Pairing request')
     const detail = String(args.detail)
     expect(detail).toContain('Extension ID：Unknown')
@@ -324,5 +361,15 @@ describe('showPairingDialog', () => {
     expect(detail).toContain('扩展 ID：abc')
     expect(detail).not.toContain('版本：')
     expect(detail).toContain('允许后该扩展可以：添加下载任务、查看任务列表、暂停 / 恢复任务、发起流媒体下载。')
+  })
+
+  it('默认按钮与取消按钮都是"拒绝"，回车不会授权', async () => {
+    h.state.dialogFollowDefault = true
+    const allowed = await showPairingDialog({ name: '演示', extensionId: 'abc', origin: 'chrome-extension://abc', version: '' })
+    const args = h.state.dialogArgs!
+    const denyIndex = (args.buttons as string[]).indexOf('拒绝')
+    expect(args.defaultId).toBe(denyIndex)
+    expect(args.cancelId).toBe(denyIndex)
+    expect(allowed).toBe(false)
   })
 })

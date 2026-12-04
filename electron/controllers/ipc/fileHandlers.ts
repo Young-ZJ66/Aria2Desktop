@@ -6,6 +6,8 @@ import { probeDownloadFileName, resolveConflictingFileName } from '../../utils/d
 import { isAllowedExternalUrl } from '../../utils/externalUrlCore'
 import { undoDuplicatedSegment } from '../../utils/pathRepair'
 import { isPathInside } from '../../utils/pathContainment'
+import { callAria2Rpc } from '../../utils/aria2Rpc'
+import { activeRpcOptions } from '../../utils/activeRpcConfig'
 import { extractArchive } from '../../services/archiveService'
 import { upnpService } from '../../services/upnpService'
 import {
@@ -16,6 +18,30 @@ import {
   logger,
   type IpcHandlerContext
 } from './shared'
+
+/**
+ * 取任务目录：先问引擎（aria2.tellStatus 的 dir）；引擎不认识这个 gid 时再查历史数据库。
+ *
+ * 引擎不认识的典型场景：应用重启后，已完成任务是从历史记录恢复的——aria2 的会话文件
+ * 只保存未完成的下载（没开 force-save），已完成的不在引擎里。
+ * 两处都没有就返回 null，由调用方如实报找不到。
+ */
+async function resolveTaskDir(ctx: IpcHandlerContext, gid: string): Promise<string | null> {
+  try {
+    const status = await callAria2Rpc({
+      ...activeRpcOptions(getSettingsFresh()),
+      method: 'aria2.tellStatus',
+      params: [gid, ['dir']],
+      timeoutMs: 5000
+    }) as { dir?: unknown }
+    const dir = typeof status?.dir === 'string' ? status.dir.trim() : ''
+    if (dir) return dir
+  } catch {
+    // 引擎不通或任务已不在引擎里：退到历史记录
+  }
+  const recorded: unknown = ctx.getHistoryDatabase()?.getOne(gid)?.dir
+  return typeof recorded === 'string' && recorded.trim() ? recorded.trim() : null
+}
 
 /**
  * 文件系统类通道（外部链接、定位/打开文件、目录探测、磁盘空间、UPnP、解压、删除）。
@@ -107,15 +133,20 @@ export function registerFileHandlers(ctx: IpcHandlerContext): void {
     }
   }, { getMainWindow: ctx.getMainWindow })
 
-  ctx.handle('open-path', async (event, filePath: string) => {
+
+  // 打开任务目录（"打开所在文件夹"各级受限通道都失败后的最后一手）。
+  // 渲染层只传 gid：目录由主进程向引擎或历史记录查询得到，不接收渲染层给的路径。
+  // 仍然只接受目录，拒绝把任意文件（尤其是 .exe/.bat/.lnk）交给系统默认程序执行；
+  // 也不接受 UNC 路径，避免触发 SMB 凭据泄露。
+  ctx.handle('open-task-dir', async (_event, gid: string) => {
     try {
-      if (typeof filePath !== 'string' || !filePath.trim()) {
-        return { success: false, error: 'Invalid path' }
+      if (typeof gid !== 'string' || !/^[0-9a-fA-F]{16}$/.test(gid)) {
+        return { success: false, error: 'Invalid gid' }
       }
-      const normalizedPath = path.normalize(filePath.trim())
-      // 该通道只用于"打开任务目录"：只接受目录，拒绝把任意文件（尤其是 .exe/.bat/.lnk）
-      // 交给系统默认程序执行；也不接受 UNC 路径，避免触发 SMB 凭据泄露。
-      if (!path.isAbsolute(normalizedPath) || normalizedPath.startsWith('\\')) {
+      const dir = await resolveTaskDir(ctx, gid)
+      if (!dir) return { success: false, error: 'Task directory not found' }
+      const normalizedPath = path.normalize(dir)
+      if (!path.isAbsolute(normalizedPath) || normalizedPath.startsWith('\\\\')) {
         return { success: false, error: 'Path not allowed' }
       }
       const stat = await fs.promises.stat(normalizedPath).catch(() => null)

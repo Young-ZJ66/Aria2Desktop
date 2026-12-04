@@ -52,12 +52,14 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useUiStore } from '@/stores/uiStore'
-import { confirm } from '@/utils/feedback'
+import { confirm, message } from '@/utils/feedback'
 import { classifyUpdateError, UPDATE_ERROR_MESSAGE_KEYS } from '@/shared/updateError'
 import type { UpdateStatus } from '@/types/electron'
 
 /** GitHub Releases 页面地址（下载失败时引导用户手动下载） */
 const GITHUB_RELEASES_URL = 'https://github.com/Young-ZJ66/Aria2Desktop/releases'
+
+
 
 const uiStore = useUiStore()
 const { t } = useI18n()
@@ -140,6 +142,9 @@ watch(
   () => uiStore.showUpdateDialog,
   (show) => {
     if (show) {
+      // 每次打开都以 store 里的标记为准：检查更新复用上次下载的包时，主进程的 downloaded 推送
+      // 早于弹窗挂载，「未校验」只能随 openUpdateDialog 传进来
+      checksumUnavailable.value = uiStore.updateChecksumUnavailable
       requestAnimationFrame(() => {
         const el = document.activeElement as HTMLElement | null
         if (el && el !== document.body && el.tagName !== 'BODY') {
@@ -159,6 +164,9 @@ onMounted(() => {
         uiStore.updateDialogState = 'downloading'
         uiStore.updatePercent = Math.round(status.percent ?? 0)
       } else if (status.state === 'downloaded') {
+        // 复用上次下载好的安装包时，「未校验」只随这次推送带来（没有 IPC 返回值）：
+        // 只置位不清零，免得推送晚于 startUpdateDownload 的返回值到达时把警示抹掉
+        if (status.checksumUnavailable === true) checksumUnavailable.value = true
         uiStore.updateDialogState = 'downloaded'
       } else if (status.state === 'available') {
         // 定时复查（主进程 24h）发现新版本：没有 IPC 返回值可拿，弹窗信息全在推送里。
@@ -223,7 +231,7 @@ async function startUpdateDownload() {
 }
 
 // 重启更新
-function restartToUpdate() {
+async function restartToUpdate() {
   // 防止重复点击（app.exit 会立即退出，但启动安装程序前有短暂延迟）
   if (restarting.value) return
 
@@ -237,13 +245,26 @@ function restartToUpdate() {
       negativeText: t('common.cancel'),
       onPositiveClick: () => {
         restarting.value = true
-        window.electronAPI?.restartAndInstall?.()
+        void installAndRestart()
       }
     })
     return
   }
   restarting.value = true
-  window.electronAPI?.restartAndInstall?.()
+  await installAndRestart()
+}
+
+/**
+ * 请求主进程退出引擎并启动安装程序。成功时进程随即退出；主进程因故中止安装
+ * （如 RPC 端口被别的进程占着，不能贸然继续）时会返回 success=false——
+ * 这时必须恢复按钮并把原因告诉用户，否则按钮一直转圈，界面像卡死了一样。
+ */
+async function installAndRestart() {
+  const result = await window.electronAPI?.restartAndInstall?.()
+  if (result && !result.success) {
+    restarting.value = false
+    message.error(t('generalSettings.updateInstallAborted', { error: result.error || t('settings.unknownError') }))
+  }
 }
 </script>
 

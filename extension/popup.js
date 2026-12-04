@@ -969,7 +969,7 @@ function bindEvents() {
       const btn = $('pairBtn')
       btn.disabled = false
       if (result.ok) {
-        showFeedback(i18n('pairingSuccess'))
+        showFeedback(i18n(result.canDelete ? 'pairingSuccessDelete' : 'pairingSuccess'))
         loadConfig().then(() => refreshStatus())
       } else {
         btn.textContent = i18n('pairWithApp')

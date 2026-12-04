@@ -160,6 +160,13 @@ Windows 上可以用 `ssh -L ...` 同样命令（Windows 10/11 自带 OpenSSH �
   需在 settings.json 的 `webConsole.trustProxy` 显式设为 `true`，服务端才会信任
   `X-Forwarded-Proto: https` 并为会话 Cookie 加 `Secure`；allowedIps 仍应只含回环
   地址，不要因此放开 `0.0.0.0/0`。
+- **反代要保留原始 Host**：控制台按请求的 `Host` 做同源校验。反代把 `Host` 改写成
+  `127.0.0.1:6802` 时，浏览器带 Cookie 的写请求会因 Origin 与 Host 不一致被
+  `403 origin_mismatch` 拒绝。Nginx 需配 `proxy_set_header Host $host;`（或透传
+  `X-Forwarded-Host`，服务端取第一个值）；Caddy 默认保留 Host。服务端只在 `trustProxy`
+  开启、且 TCP 对端是本机回环地址（代理与本程序同机）时才采信 `X-Forwarded-Host`，
+  其它来源的转发头一律忽略，外部客户端无法伪造。已知取舍：此时来自回环地址的直连
+  请求不再套用本机地址名单，只靠会话 Cookie 与同源校验把关。
 
 ## Web 控制台的实时推送、离线快照与通知
 

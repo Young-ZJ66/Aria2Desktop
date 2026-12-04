@@ -98,6 +98,16 @@ describe('invoke 通道透传', () => {
     expect(lastInvoke()).toEqual({ channel: 'settings-export', args: [undefined] })
   })
 
+  it('已配对扩展列表无参，撤销按扩展 ID 透传（设置页「浏览器扩展」卡片）', async () => {
+    await api.listPairedExtensions()
+    expect(lastInvoke()).toEqual({ channel: 'extension-list-paired', args: [] })
+    await api.revokePairedExtension('abcdefghijklmnopqrstuvwxyzabcdef')
+    expect(lastInvoke()).toEqual({
+      channel: 'extension-revoke',
+      args: ['abcdefghijklmnopqrstuvwxyzabcdef']
+    })
+  })
+
   it('pluginsMarketList 把 force 归一成布尔值', async () => {
     await api.pluginsMarketList()
     expect(lastInvoke().args).toEqual([false])

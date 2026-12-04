@@ -11,7 +11,8 @@ const h = vi.hoisted(() => {
     probeCalls: [] as string[],
     probed: '' as string,
     conflict: { conflict: false, fileName: '' } as { conflict: boolean; fileName: string },
-    rpcCalls: [] as Array<Record<string, unknown>>
+    rpcCalls: [] as Array<Record<string, unknown>>,
+    rpcError: null as unknown
   }
   return { state }
 })
@@ -33,6 +34,7 @@ vi.mock('../../utils/activeRpcConfig', () => ({
 vi.mock('../../utils/aria2Rpc', () => ({
   callAria2Rpc: async (options: Record<string, unknown>) => {
     h.state.rpcCalls.push(options)
+    if (h.state.rpcError) throw h.state.rpcError
     return 'gid-test-1'
   }
 }))
@@ -163,5 +165,60 @@ describe('buildAdd 的下发参数', () => {
     expect(params[1]['user-agent']).toBe('Mozilla/5.0')
     expect(params[1].header).toEqual(['cookie: sid=abc'])
     expect(host.logger.info).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('POST /api/add 的幂等去重（requestId）', () => {
+  // 扩展批量发送超时后重发 / SW 续传都会带着同一个 requestId 再来一次
+  const url = 'https://example.com/pan/pkg.zip'
+  beforeEach(() => {
+    h.state.settings = {
+      download: { defaultDir: 'D:\\Downloads', maxConnectionPerServer: 5 },
+      category: { autoClassify: true, categories: [] }
+    }
+    h.state.rpcCalls = []
+    h.state.rpcError = null
+    h.state.probed = ''
+    h.state.conflict = { conflict: false, fileName: '' }
+  })
+
+  it('同一 requestId 重复提交只建一个任务，第二次返回同一结果并标记 deduplicated', async () => {
+    const host = makeHost()
+    const first = await buildAdd(host, url, '', undefined, 'req-dedupe-0001')
+    const second = await buildAdd(host, url, '', undefined, 'req-dedupe-0001')
+
+    expect(h.state.rpcCalls).toHaveLength(1)
+    expect(first.status).toBe(200)
+    expect(first.payload.deduplicated).toBeUndefined()
+    expect(second.status).toBe(200)
+    expect(second.payload).toMatchObject({ ok: true, gid: 'gid-test-1', deduplicated: true })
+  })
+
+  it('并发重复的 requestId 共享同一次建任务（重发与续传同时到达）', async () => {
+    const results = await Promise.all([
+      buildAdd(makeHost(), url, '', undefined, 'req-dedupe-0002'),
+      buildAdd(makeHost(), url, '', undefined, 'req-dedupe-0002')
+    ])
+    expect(h.state.rpcCalls).toHaveLength(1)
+    expect(results.map(result => result.status)).toEqual([200, 200])
+  })
+
+  it('失败结果不缓存：同一 requestId 失败后重试会再次建任务', async () => {
+    h.state.rpcError = new Error('engine down')
+    const failed = await buildAdd(makeHost(), url, '', undefined, 'req-dedupe-0003')
+    expect(failed.status).toBe(502)
+
+    h.state.rpcError = null
+    const retried = await buildAdd(makeHost(), url, '', undefined, 'req-dedupe-0003')
+    expect(retried.status).toBe(200)
+    expect(h.state.rpcCalls).toHaveLength(2)
+  })
+
+  it('非法 requestId 被忽略，不做去重（每个请求各自建任务）', async () => {
+    await buildAdd(makeHost(), url, '', undefined, 'short')
+    await buildAdd(makeHost(), url, '', undefined, 'has spaces and $$')
+    await buildAdd(makeHost(), url, '', undefined, 42 as unknown as string)
+    await buildAdd(makeHost(), url, '', undefined, 'x'.repeat(65))
+    expect(h.state.rpcCalls).toHaveLength(4)
   })
 })

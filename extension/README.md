@@ -6,16 +6,18 @@ Chrome/Edge 扩展：把浏览器里的下载交给 Aria2 Desktop 处理。
 
 ### 连接应用：一键配对（推荐）
 
-装好扩展后，在弹窗中点「**一键配对 Aria2 Desktop**」→ 应用会弹出确认对话框 → 点「允许」，
+装好扩展后，在弹窗中点「**一键配对 Aria2 Desktop**」→ 应用会弹出确认对话框 → 点「允许（不含删除）」或「允许并可删除任务」，
 访问凭据（受限 token）会**自动填入并保存**，无需手动复制粘贴。
 
-> 安全说明：配对需要你在应用弹窗里明确点「允许」才会签发凭据；网页无法触发配对
+> 安全说明：配对需要你在应用弹窗里明确点其中一个「允许」按钮才会签发凭据（直接回车或按 Esc 等于拒绝）；网页无法触发配对
 > （仅限本机扩展来源）。确认框会显示扩展名称、扩展 ID、来源与本次**实际授予的权限范围**，
 > 请核对后再允许。如果应用弹出了你没有预期的配对请求，请点「拒绝」。
 
-配对签发的 token 默认只含**最小可用权限**：`download:add`（添加下载）、`tasks:read`（查看任务）、
-`tasks:control`（暂停/继续任务）、`stream:control`（流媒体下载）。它**不能**删除任务
-（`tasks:delete` 需显式授权），也不等于 RPC 密钥——拿不到引擎的完整控制权。
+点「允许（不含删除）」签发的 token 只含**最小可用权限**：`download:add`（添加下载）、`tasks:read`（查看任务）、
+`tasks:control`（暂停/继续任务）、`stream:control`（流媒体下载），**不能**删除任务。
+如果希望扩展也能从队列移除任务，请点「允许并可删除任务」：会额外授予 `tasks:delete`
+（移除任务会丢进度，但不删已下载的文件）。已经配对过的扩展需要点「重新配对」才能获得删除权限。
+无论哪种 token 都不等于 RPC 密钥——拿不到引擎的完整控制权。
 
 > 可选加固：启动 App 前设置环境变量 `ARIA2_EXTENSION_ALLOWED_IDS=<扩展ID>[,<扩展ID>...]`，
 > 可把允许配对的扩展 ID 限制在已知名单内（不设置则不限制，保持开发者加载解压版可用）。
@@ -122,7 +124,7 @@ App 在运行时会在**本机回环地址**上提供一个小接口，扩展优
 | `POST /api/task` | `tasks:control`（pause/resume）、`tasks:delete`（remove） | 暂停 / 继续 / 从队列移除任务（remove 不删已下载文件） |
 | `POST /api/stream` | `stream:control` | 把整页链接交给 App 的 yt-dlp 下载模式 |
 | `GET /api/stream-tasks` | `stream:control` | 流媒体任务列表 |
-| `POST /api/stream-task` | `stream:control` | 暂停 / 继续 / 移除流媒体任务 |
+| `POST /api/stream-task` | `stream:control`（pause/resume）、`tasks:delete`（remove） | 暂停 / 继续 / 移除流媒体任务（remove 不删已下载文件） |
 | `POST /api/unpair` | 本次请求所用的 token | 扩展主动交还自己的凭据 |
 | `POST /api/mcp` | 任意有效凭据 | MCP（Model Context Protocol）端点，供 AI 客户端驱动下载 |
 

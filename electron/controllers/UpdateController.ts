@@ -40,6 +40,8 @@ export interface PersistedUpdateState {
   downloadedVersion: string
   notes: string
   savedAt: number
+  /** 安装包下载时 release 未附带校验文件、未能验证完整性；旧版状态文件没有该字段，按已校验处理 */
+  checksumUnavailable?: boolean
 }
 
 /**
@@ -58,7 +60,8 @@ export function parsePersistedUpdateState(raw: string): PersistedUpdateState | n
       downloadedPath,
       downloadedVersion: downloadedVersion.trim(),
       notes: typeof parsed.notes === 'string' ? parsed.notes : '',
-      savedAt: typeof parsed.savedAt === 'number' && Number.isFinite(parsed.savedAt) ? parsed.savedAt : 0
+      savedAt: typeof parsed.savedAt === 'number' && Number.isFinite(parsed.savedAt) ? parsed.savedAt : 0,
+      ...(parsed.checksumUnavailable === true ? { checksumUnavailable: true } : {})
     }
   } catch {
     return null
@@ -83,6 +86,8 @@ export class UpdateController {
   private getWindow: () => BrowserWindow | null
   private downloadedPath: string = ''
   private downloadedVersion: string = ''
+  /** 已下载的安装包是否未能通过 SHA-256 校验（release 未附带校验文件）：重启后复用时也要让弹窗再确认一次 */
+  private downloadedChecksumUnavailable = false
   private persistedNotes: string = ''
   private persistedStateLoaded = false
   private isDownloading = false
@@ -123,6 +128,7 @@ export class UpdateController {
       }
       this.downloadedPath = state.downloadedPath
       this.downloadedVersion = state.downloadedVersion
+      this.downloadedChecksumUnavailable = state.checksumUnavailable === true
       this.persistedNotes = state.notes
       logger.info(`[UpdateController] 已恢复待安装更新状态: v${state.downloadedVersion}`)
     } catch (error) {
@@ -139,7 +145,8 @@ export class UpdateController {
         downloadedPath: this.downloadedPath,
         downloadedVersion: this.downloadedVersion,
         notes: notes || this.persistedNotes,
-        savedAt: Date.now()
+        savedAt: Date.now(),
+        ...(this.downloadedChecksumUnavailable ? { checksumUnavailable: true } : {})
       }
       fs.mkdirSync(path.dirname(statePath), { recursive: true })
       fs.writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf-8')
@@ -165,6 +172,8 @@ export class UpdateController {
     notes?: string
     /** 本次会话中该版本安装包是否已下载完成 */
     alreadyDownloaded?: boolean
+    /** 已下载的待安装包未能验证完整性（release 未附带校验文件）：UI 安装前需再次确认 */
+    checksumUnavailable?: boolean
     /** 该平台不支持应用内安装（macOS/Linux）：UI 改为引导去 Release 页 */
     manualDownload?: boolean
     error?: string
@@ -191,13 +200,19 @@ export class UpdateController {
       })
       const alreadyDownloaded = this.downloadedVersion === latestVersion &&
         !!this.downloadedPath && fs.existsSync(this.downloadedPath)
+      // 复用的安装包当初没校验过：标记随返回值带给调用方，并推给渲染层的更新弹窗再次确认
+      const checksumUnavailable = alreadyDownloaded && this.downloadedChecksumUnavailable
+      if (checksumUnavailable) {
+        this.sendToRenderer({ state: 'downloaded', version: latestVersion, checksumUnavailable: true })
+      }
       return {
         success: true,
         hasUpdate: true,
         version: latestVersion,
         notes,
         alreadyDownloaded,
-        manualDownload: !UpdateController.AUTO_INSTALL_SUPPORTED
+        manualDownload: !UpdateController.AUTO_INSTALL_SUPPORTED,
+        ...(checksumUnavailable ? { checksumUnavailable: true } : {})
       }
     } catch (error) {
       return { success: false, hasUpdate: false, error: error instanceof Error ? error.message : String(error) }
@@ -230,25 +245,30 @@ export class UpdateController {
     if (this.isDownloading) {
       return { success: false, error: 'Download already in progress' }
     }
-    this.ensurePersistedUpdateState()
+    // 占位必须发生在下面第一个 await 之前：否则并发调用都先卡在 fetchLatestReleaseInfo 上被同时放行，
+    // 两路下载互相覆盖同一个 .download 文件（isDownloading 把守的前提是「同步占位」）
+    this.isDownloading = true
     try {
+      this.ensurePersistedUpdateState()
       const { tag, notes } = await this.fetchLatestReleaseInfo()
       const latestVersion = tag.replace(/^v/i, '')
       if (compareVersions(latestVersion, app.getVersion()) <= 0) {
         return { success: false, error: 'No update available' }
       }
-      // 同版本已下载完成时直接复用，不重复下载
+      // 同版本已下载完成时直接复用，不重复下载。校验状态随复用结果一起带回：
+      // 否则重启后弹窗不知道这个包当初没能校验，会不经确认直接安装
       if (this.downloadedVersion === latestVersion && this.downloadedPath && fs.existsSync(this.downloadedPath)) {
         this.persistUpdateState(notes)
-        this.sendToRenderer({ state: 'downloaded', version: latestVersion })
-        return { success: true }
+        this.sendToRenderer({ state: 'downloaded', version: latestVersion, ...(this.downloadedChecksumUnavailable ? { checksumUnavailable: true } : {}) })
+        return { success: true, ...(this.downloadedChecksumUnavailable ? { checksumUnavailable: true } : {}) }
       }
 
-      this.isDownloading = true
       const artifact = this.buildInstallerArtifact(latestVersion)
       const { checksumUnavailable } = await this.downloadInstaller(artifact.url, latestVersion, artifact.fileName)
+      this.downloadedChecksumUnavailable = checksumUnavailable === true
       this.persistUpdateState(notes)
-      this.sendToRenderer({ state: 'downloaded', version: latestVersion })
+      // 推送也带上校验状态：更新弹窗在拿不到返回值的路径下同样能看到「未校验」
+      this.sendToRenderer({ state: 'downloaded', version: latestVersion, ...(checksumUnavailable === true ? { checksumUnavailable: true } : {}) })
       return { success: true, checksumUnavailable }
     } catch (error) {
       // 失败原因通过返回值交给渲染层展示（附 GitHub 手动下载指引），不再推送 error 状态避免重复提示
@@ -554,9 +574,11 @@ export class UpdateController {
    * 全量下载（手动跟随重定向 + 断点续传），完成后就地做 SHA-256 校验。
    *
    * 续传机制：临时文件名固定（见 downloadInstaller），重试时若 .download 已有半截内容，
-   * 发 `Range: bytes=N-` 从末尾继续。响应二态处理：
+   * 发 `Range: bytes=N-` 从末尾继续。响应处理：
    * - 206 且 content-range 起点与本地一致 → 追加模式续传；
-   * - 200（服务器不支持 Range，或远端文件已变）→ 截断重下，从头开始。
+   * - 206 起点不一致（远端文件已变/CDN 缓存异常）→ 丢弃这次响应、删掉半截文件，不带 Range 从头重下一次；
+   * - 200（服务器不支持 Range，或远端文件已变）→ 截断重下，从头开始；
+   * - 其余状态码（204、缺 location 的 3xx 等）一律按下载失败处理，响应体不是安装包内容。
    * 校验失败的半截文件由调用方删除——绝不把损坏的前缀续成损坏的安装包。
    */
   private downloadWithRedirects(
@@ -564,7 +586,8 @@ export class UpdateController {
     filePath: string,
     version: string,
     originalUrl: string,
-    redirectCount: number
+    redirectCount: number,
+    allowResume = true
   ): Promise<{ checksumUnavailable?: boolean }> {
     return new Promise((resolve, reject) => {
       if (redirectCount > MAX_REDIRECTS) {
@@ -574,47 +597,72 @@ export class UpdateController {
 
       // 断点续传起点：本地已有半截内容时从末尾继续（同步 stat，与创建写流的间隙不存在竞态——
       // 本应用同时只允许一个下载任务，isDownloading 在入口把守）
+      // 作废重下（allowResume=false）一律从 0 开始：本地半截即使没删干净也不能当有效前缀
       let startOffset = 0
-      try {
-        startOffset = fs.existsSync(filePath) ? fs.statSync(filePath).size : 0
-      } catch {
-        startOffset = 0
+      if (allowResume) {
+        try {
+          startOffset = fs.existsSync(filePath) ? fs.statSync(filePath).size : 0
+        } catch {
+          startOffset = 0
+        }
       }
       const rangeHeaders: Record<string, string> = {}
       if (startOffset > 0) rangeHeaders.Range = `bytes=${startOffset}-`
 
+      let discarded = false
       const req = https.request(this.buildRequestOptions(url, 'GET', rangeHeaders), (res) => {
         // 手动跟随重定向（GitHub 资产下载会 302 到 CDN），Range 头在下一跳继续携带
         if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           res.resume()
           const nextUrl = new URL(res.headers.location, url).toString()
-          this.downloadWithRedirects(nextUrl, filePath, version, originalUrl, redirectCount + 1)
+          this.downloadWithRedirects(nextUrl, filePath, version, originalUrl, redirectCount + 1, allowResume)
             .then(resolve)
             .catch(reject)
           return
         }
 
-        if (!res.statusCode || res.statusCode >= 400) {
+        // 只有 200 与 206 携带安装包内容：204、缺 location 的 3xx 等若落到「按全量处理」分支，
+        // 空响应体/错误页会被当成完整安装包写盘
+        if (!res.statusCode || (res.statusCode !== 200 && res.statusCode !== 206)) {
           res.resume()
           reject(new Error(`Download failed: ${res.statusCode}`))
           return
         }
 
-        // 206 = 服务器接受了续传；其余（200）一律按全量处理
+        // 206 = 服务器接受了续传；200 一律按全量处理
         let resumed = false
+        const contentRange = String(res.headers['content-range'] ?? '')
         if (res.statusCode === 206) {
-          const rangeMatch = /bytes (\d+)-/.exec(String(res.headers['content-range'] ?? ''))
-          // 起点与本地不一致（远端文件已变/CDN 缓存层异常）时不能续：当全量重下
-          resumed = !!rangeMatch && Number(rangeMatch[1]) === startOffset
-          if (!resumed) startOffset = 0
-        } else {
-          startOffset = 0
+          const rangeMatch = /^bytes (\d+)-/.exec(contentRange.trim())
+          const rangeStart = rangeMatch ? Number(rangeMatch[1]) : NaN
+          // 续传成立：本地有半截，且远端正好从末尾开始
+          resumed = startOffset > 0 && rangeStart === startOffset
+          // 没带 Range 却回了从 0 开始的 206：内容是完整的，按全量处理即可；其余对不上的都是残缺内容
+          const mismatched = !resumed && !(startOffset === 0 && rangeStart === 0)
+          if (mismatched) {
+            if (!allowResume) {
+              // 已经不带 Range 重下过一次，远端仍回一个起点不对的 206：按失败处理，不把残缺内容写成安装包
+              res.resume()
+              reject(new Error(`Unexpected Content-Range: ${contentRange}`))
+              return
+            }
+            // 起点与本地不一致（远端文件已变/CDN 缓存层异常）：本地半截已作废。
+            // 丢弃这次响应、删掉半截文件后不带 Range 从头重下一次
+            discarded = true
+            res.destroy()
+            this.cleanupTempFile(filePath)
+            this.downloadWithRedirects(url, filePath, version, originalUrl, redirectCount, false)
+              .then(resolve)
+              .catch(reject)
+            return
+          }
         }
+        startOffset = resumed ? startOffset : 0
 
         // 总大小：206 的 content-length 是"剩余字节"，真实总量在 content-range 的 /total 里
         let total = 0
-        if (resumed) {
-          const totalMatch = /\/(\d+)$/.exec(String(res.headers['content-range'] ?? ''))
+        if (res.statusCode === 206) {
+          const totalMatch = /\/(\d+)$/.exec(contentRange)
           total = totalMatch ? Number(totalMatch[1]) : 0
         } else {
           total = Number(res.headers['content-length'] || 0)
@@ -670,7 +718,12 @@ export class UpdateController {
 
       // 30 秒内无数据视为超时，避免长时间无响应
       req.setTimeout(30000, () => req.destroy(new Error('Download timed out')))
-      req.on('error', reject)
+      // 主动丢弃响应（206 起点不一致）后 socket 被销毁可能再冒出连接错误：
+      // 结果已交给重下的那次请求，这里不能再反向结算
+      req.on('error', (err) => {
+        if (discarded) return
+        reject(err)
+      })
       req.end()
     })
   }

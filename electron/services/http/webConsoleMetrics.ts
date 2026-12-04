@@ -8,10 +8,30 @@ import { activeRpcOptions } from '../../utils/activeRpcConfig'
 import { getSettingsFresh } from '../../utils/settingsAccessor'
 import type { TaskSummary } from './webConsoleTypes'
 
-/** aria2 任务 → 前端精简结构（名称取文件名，回退首个 URI） */
+function fileName(filePath: unknown): string {
+  return String(filePath || '').split(/[\\/]/).pop() || ''
+}
+
+/** 文件所在目录的名字：路径按分隔符拆开后取倒数第二段，Windows 与 POSIX 写法都认 */
+function parentDirName(filePath: unknown): string {
+  const parts = String(filePath || '').split(/[\\/]/).filter(part => part !== '')
+  return parts.length >= 2 ? parts[parts.length - 2] : ''
+}
+
+/**
+ * aria2 任务 → 前端精简结构（单文件取文件名；多文件种子取种子名；回退首个 URI）。
+ *
+ * 多文件种子的 files[0].path 是列表里第一个文件，又长又没辨识度，aria2 的种子名才是用户认任务用的，
+ * 所以 tell* 的字段清单里必须带上 bitTorrent。元数据种子的 name 为空，此时取文件所在目录名
+ * ——下载目录通常就是按种子名建的。
+ */
 export function mapAria2Task(task: Record<string, unknown>): TaskSummary {
   const files = Array.isArray(task.files) ? task.files as { path?: string; uris?: { uri?: string }[] }[] : []
-  const name = files[0]?.path?.split(/[\\/]/).pop() || files[0]?.uris?.[0]?.uri || String(task.gid)
+  const bitTorrent = task.bitTorrent && typeof task.bitTorrent === 'object' ? (task.bitTorrent as { name?: unknown }) : null
+  const torrentName = bitTorrent && files.length > 1
+    ? String(bitTorrent.name ?? '').trim() || parentDirName(files[0]?.path)
+    : ''
+  const name = torrentName || fileName(files[0]?.path) || files[0]?.uris?.[0]?.uri || String(task.gid)
   return {
     gid: String(task.gid),
     status: String(task.status),
@@ -22,14 +42,16 @@ export function mapAria2Task(task: Record<string, unknown>): TaskSummary {
   }
 }
 
+/** aria2 tell* 的字段清单：多文件种子要靠 bitTorrent.name 才能给出有辨识度的任务名 */
+const TASK_FIELDS = ['gid', 'status', 'files', 'bitTorrent', 'totalLength', 'completedLength', 'downloadSpeed']
+
 /** 一次性拉齐三类任务与全局统计（/api/status 与 SSE 帧共用同一份结构） */
 export async function buildStatusSnapshot(): Promise<Record<string, unknown>> {
-  const fields = ['gid', 'status', 'files', 'totalLength', 'completedLength', 'downloadSpeed']
   const [globalStat, active, waiting, stopped] = await Promise.all([
     callAria2Rpc({ ...activeRpcOptions(), method: 'aria2.getGlobalStat' }),
-    callAria2Rpc({ ...activeRpcOptions(), method: 'aria2.tellActive', params: [fields] }),
-    callAria2Rpc({ ...activeRpcOptions(), method: 'aria2.tellWaiting', params: [0, 100, fields] }),
-    callAria2Rpc({ ...activeRpcOptions(), method: 'aria2.tellStopped', params: [0, 100, fields] })
+    callAria2Rpc({ ...activeRpcOptions(), method: 'aria2.tellActive', params: [TASK_FIELDS] }),
+    callAria2Rpc({ ...activeRpcOptions(), method: 'aria2.tellWaiting', params: [0, 100, TASK_FIELDS] }),
+    callAria2Rpc({ ...activeRpcOptions(), method: 'aria2.tellStopped', params: [0, 100, TASK_FIELDS] })
   ])
   return {
     globalStat,
@@ -48,11 +70,10 @@ export async function buildStatusSnapshot(): Promise<Record<string, unknown>> {
  */
 export async function buildQueueSnapshot(): Promise<Record<string, unknown>> {
   const queue = getSettingsFresh()?.queue ?? {}
-  const fields = ['gid', 'status', 'files', 'totalLength', 'completedLength', 'downloadSpeed']
   const waiting = (await callAria2Rpc({
     ...activeRpcOptions(),
     method: 'aria2.tellWaiting',
-    params: [0, 100, fields]
+    params: [0, 100, TASK_FIELDS]
   })) as Record<string, unknown>[]
   const tasks = waiting.map(task => mapAria2Task(task))
   return {

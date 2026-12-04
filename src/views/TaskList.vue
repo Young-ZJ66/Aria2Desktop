@@ -1112,7 +1112,7 @@ async function openTaskLocation(task: Aria2Task) {
       }
     }
 
-    result = await window.electronAPI.openPath(task.dir)
+    result = await window.electronAPI.openTaskDir(task.gid)
     if (result?.success) {
       message.success(t('task.openedDir'))
     } else {

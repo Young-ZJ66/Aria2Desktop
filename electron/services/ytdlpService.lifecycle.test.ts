@@ -138,10 +138,15 @@ vi.mock('child_process', async () => {
 
 // 假 fs 需要维护 exists 集合的真实变化，否则「备份后恢复」这类流程会因为
 // 备份文件"看起来不存在"而走不到恢复分支。
+/** 设定后，删除已存在的 .bak 备份文件时 rmSync 抛这个错误（模拟 Windows 上旧版仍在运行、文件被占用） */
+let removeBackupError: Error | null = null
 const fsMock = {
   existsSync: (p: string) => h.state.exists.has(fsKey(p)),
   mkdirSync: (p: string) => h.state.mkdirs.push(fsKey(p)),
   rmSync: (p: string) => {
+    if (removeBackupError !== null && fsKey(p).endsWith('.bak') && h.state.exists.has(fsKey(p))) {
+      throw removeBackupError
+    }
     h.state.removed.push(fsKey(p))
     h.state.exists.delete(fsKey(p))
   },
@@ -175,6 +180,7 @@ function reset(): void {
   s.fetchTextResult = ''
   s.downloadCalls.length = 0
   s.downloadThrows = null
+  removeBackupError = null
   s.expectedSha = 'a'.repeat(64)
   s.actualSha = 'a'.repeat(64)
   s.logs.info.length = 0
@@ -388,6 +394,25 @@ describe('installYtdlp：按需安装', () => {
       'C:/Users/test/AppData/yt-dlp/yt-dlp.exe.bak',
       'C:/Users/test/AppData/yt-dlp/yt-dlp.exe'
     ])
+  })
+
+  it('备份删不掉时保留备份，不回滚已经自检通过的新版本', async () => {
+    h.state.exists.add('C:/Users/test/AppData/yt-dlp/yt-dlp.exe')
+    h.state.behaviors.push({ stdout: ['2026.01.15'] })
+    // Windows：旧版 yt-dlp.exe 还被某个进程运行着，删除备份报 EBUSY
+    removeBackupError = Object.assign(new Error('busy'), { code: 'EBUSY' })
+
+    const result = await service.installYtdlp()
+
+    expect(result).toEqual({ success: true, version: '2026.01.15' })
+    expect(h.state.exists.has('C:/Users/test/AppData/yt-dlp/yt-dlp.exe')).toBe(true)
+    expect(h.state.exists.has('C:/Users/test/AppData/yt-dlp/yt-dlp.exe.bak')).toBe(true)
+    expect(h.state.renames.map(pair => pair.map(fsKey))).toEqual([
+      ['C:/Users/test/AppData/yt-dlp/yt-dlp.exe', 'C:/Users/test/AppData/yt-dlp/yt-dlp.exe.bak'],
+      ['C:/Users/test/AppData/yt-dlp/yt-dlp.exe.download', 'C:/Users/test/AppData/yt-dlp/yt-dlp.exe']
+    ])
+    expect(h.state.removed).not.toContain('C:/Users/test/AppData/yt-dlp/yt-dlp.exe')
+    expect(h.state.logs.warn.some(args => String(args[0]).includes('备份'))).toBe(true)
   })
 
   it('并发点击复用同一个安装 Promise，不重复下载', async () => {

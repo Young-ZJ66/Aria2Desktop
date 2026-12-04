@@ -639,13 +639,9 @@ describe('文件通道的兜底', () => {
     expect(await handlers.get('open-file')!({}, '')).toEqual({ success: false, error: 'Invalid path' })
   })
 
-  it('open-file 找不到文件、open-path 只接受目录', async () => {
+  it('open-file 找不到文件时返回错误', async () => {
     const handlers = await registered()
     expect(await handlers.get('open-file')!({}, 'E:/downloads/missing.zip')).toEqual({ success: false, error: 'Path not found' })
-    state.files.add('E:/downloads/a.zip')
-    expect(await handlers.get('open-path')!({}, path.resolve('E:/downloads/a.zip'))).toEqual({ success: false, error: 'Only directories can be opened' })
-    state.dirs.add('E:/downloads/sub')
-    expect(await handlers.get('open-path')!({}, path.resolve('E:/downloads/sub'))).toEqual({ success: true })
   })
 
   it('路径策略判定抛错时文件通道不崩', async () => {
@@ -690,12 +686,6 @@ describe('文件通道的兜底', () => {
     expect(state.shellCalls.some(call => call.kind === 'open' && call.arg.endsWith('a.txt'))).toBe(true)
   })
 
-  it('open-path 打开失败时返回错误', async () => {
-    const handlers = await registered()
-    state.dirs.add('E:/downloads/sub')
-    state.openPathThrows = true
-    expect(await handlers.get('open-path')!({}, path.resolve('E:/downloads/sub'))).toEqual({ success: false, error: 'Error: openPath boom' })
-  })
 
   it('压缩包在下载根内时交给解压服务', async () => {
     const handlers = await registered()

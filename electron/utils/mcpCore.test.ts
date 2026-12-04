@@ -249,6 +249,20 @@ describe('MCP 工具标注与权限', () => {
     }
   })
 
+  it('移除任务 / 清除结果记录必须映射到 tasks:delete，其余工具不得要求 tasks:delete', () => {
+    // 默认配对令牌不含 tasks:delete：删除类工具不能退化到 tasks:control，否则最小权限形同虚设
+    expect(MCP_TOOL_SCOPES.remove_task).toBe('tasks:delete')
+    expect(MCP_TOOL_SCOPES.purge_download_result).toBe('tasks:delete')
+    for (const tool of MCP_TOOLS) {
+      if (tool.name === 'remove_task' || tool.name === 'purge_download_result') continue
+      expect(MCP_TOOL_SCOPES[tool.name], tool.name).not.toBe('tasks:delete')
+    }
+    // 描述如实写明所需 scope：MCP 客户端被 403 时才知道是权限问题、该找用户要什么
+    const byName = new Map(MCP_TOOLS.map(t => [t.name, t]))
+    expect(byName.get('remove_task')?.description).toContain('tasks:delete')
+    expect(byName.get('purge_download_result')?.description).toContain('tasks:delete')
+  })
+
   it('要求 confirm 的工具必须同时标 destructiveHint（客户端才知道要弹确认）', () => {
     const byName = new Map(MCP_TOOLS.map(t => [t.name, t]))
     for (const name of MCP_CONFIRM_REQUIRED_TOOLS) {
